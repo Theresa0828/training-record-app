@@ -1,45 +1,83 @@
 // The in-class screen. A tap changes memory, updates only what it touched, and saves in the background.
-import { h, button, holdButton, backButton, go, home, openSheet, toast, dismissActionToast } from './dom.js';
+import { h, button, holdButton, backButton, back, go, home, swap, openSheet, toast, dismissActionToast } from './dom.js';
+import { uploadRecord, isWaiting, isConnected } from './sync.js';
 import * as store from './store.js';
 import {
   MAX_SETS, DEFAULT_TAGS, DEFAULT_PROPS, chooserOptions, painList, painText, painShort, setPainMap, setText, rowDetails, exerciseHistory, exerciseTrend, ASSIST_LEVELS, dateKey, newId, makeRow, makeSet,
   doneSessions, startingRows, isBpFlagged, expectedDigits, resolveStaleDraft, swapRow, commonSprings, nextClassNumber, classLabel, moveRow, setLoad, equipmentText, BAND, effortLevel,
+  bookingFrom, partnerFor, pairClassNumber, planForPartner, rowsFromSession, classTeacherId, classCountFor, termFor, termFields, ownHistory, planIdFor,
+  STATUS_DETAILS, statusDetail, statusText,
 } from './core.js';
 import { kindLabel } from './today.js';
 import { exercisePicker, rememberSwaps } from './library.js';
 import { handoutButton } from './handout.js';
 import { classNumberSheet, nextDateControl, nextDateSheet, nextDateText } from './classinfo.js';
 import { springEditor as springControls } from './spring.js';
+import { apparatusOf, apparatusSprings } from './plan.js';
 import { numberSheet } from './numpad.js';
 import { icon } from './icons.js';
 import { openPainSheet as openPainMap, painScores } from './painsheet.js';
 import { trendChart } from './trend.js';
 import { dragHandle } from './sortable.js';
+import { swipeToDelete } from './swipe.js';
 import { termRing } from './charts.js';
 import { equipmentControl } from './equipment.js';
 import { paramTile } from './param.js';
+import { captureForExercise } from './photos.js';
+import { rowMedia } from './core.js';
+import { me, team, mine, myPlan, myPlanId, notMineClassView } from './team.js';
 
 const SET_NAMES = ['一', '二', '三', '四', '五'];
 const STATUS_FLAGS = [['pain', '疼痛'], ['sleep', '睡眠'], ['diet', '飲食'], ['mood', '心情']];
 const PANEL_TABS = [['set', '重量次數'], ['feel', '感受與備註']];
 const UNDO_LIMIT = 60;
 
-/** The count runs by itself. Classes opened before it did get their number the first time they open. */
+/**
+ * The other student of today's 1:2 class (two names in one calendar title, 2026-11-24), or null.
+ * first tells whose name comes first in the title, so the two names keep their places when switching.
+ */
+export function todayPair(studentId) {
+  const today = dateKey();
+  const events = store.all('events');
+  const students = store.all('students');
+  const booking = bookingFrom(events, students, studentId, today);
+  const partner = booking?.date === today ? partnerFor(events, students, booking) : null;
+  return partner ? { partner, first: String(booking.id).endsWith('#1') } : null;
+}
+
+/**
+ * The count runs by itself. Classes opened before it did get their number the first time they open.
+ * A 1:2 class counts for both (2026-11-24): the partner's number today when they opened first, otherwise the larger
+ * of the two counts, so a class one of them missed still counts for the pair.
+ * A student who counts each teacher separately (2026-11-25 sixth form) gets this teacher's own number and term size.
+ */
 function giveClassNumber(session, student) {
   if (session.classNo) return;
+  const staff = team();
+  const teacher = classTeacherId(session, staff);
+  const sameTeacher = (s) => classTeacherId(s, staff) === teacher;
   const history = doneSessions(store.all('sessions'), session.studentId).filter((s) => s.id !== session.id);
-  const { no, size } = nextClassNumber(history, student);
+  let { no, size } = classCountFor(history, student, teacher, staff);
+  const term = termFor(student, teacher, staff);
+  const partner = session.pairWith ? store.get('students', session.pairWith) : null;
+  if (partner) {
+    const theirs = store.all('sessions').find((s) => s.studentId === partner.id && s.date === session.date && s.classNo && sameTeacher(s));
+    ({ no, size } = theirs ? { no: theirs.classNo, size: theirs.packageSize }
+      : pairClassNumber({ no, size }, classCountFor(doneSessions(store.all('sessions'), partner.id), partner, teacher, staff),
+        !!term.classStart?.no, !!termFor(partner, teacher, staff).classStart?.no));
+  }
   session.classNo = no;
   session.packageSize = size;
   // A number set by hand is for one class only; after that the count carries on from it.
-  if (student?.classStart) store.save('students', { ...student, classStart: null, packageSize: size });
+  if (student && term.classStart) store.save('students', { ...student, ...termFields(student, teacher, staff, { classStart: null, packageSize: size }) });
 }
 
 /** Opens today's session for the student, or starts one from the plan or the last class. */
 export function openSession(studentId, kind) {
   const today = dateKey();
   const student = store.get('students', studentId);
-  const existing = store.all('sessions').find((s) => s.studentId === studentId && s.date === today);
+  // Another teacher's class today stays theirs (2026-11-26): this teacher opens their own.
+  const existing = store.all('sessions').find((s) => s.studentId === studentId && s.date === today && mine(s));
   if (existing) {
     if (!existing.classNo) {
       giveClassNumber(existing, student);
@@ -47,15 +85,28 @@ export function openSession(studentId, kind) {
     }
     return existing;
   }
-  const history = doneSessions(store.all('sessions'), studentId);
-  const plan = store.get('plans', studentId);
+  // Opened from the overview, the kind comes from today's booking on this teacher's calendar (2026-11-26: a Pilates
+  // teacher's first class with a strength student is Pilates).
+  const booking = bookingFrom(store.all('events'), store.all('students'), studentId, today);
+  kind = kind || (booking?.date === today ? booking.kind : '');
+  // Each teacher starts from their own plan and their own last class (2026-11-26).
+  const history = ownHistory(doneSessions(store.all('sessions'), studentId), team(), me(), kind);
+  const plan = myPlan(studentId);
+  const partner = todayPair(studentId)?.partner;
+  let rows = startingRows(plan, history);
+  // A new student in a 1:2 class starts from the partner's exercises today, so the list is not built twice.
+  if (!rows.length && partner) {
+    const theirs = store.all('sessions').find((s) => s.studentId === partner.id && s.date === today && mine(s));
+    const partnerHistory = ownHistory(doneSessions(store.all('sessions'), partner.id), team(), me(), kind);
+    rows = planForPartner(theirs ? rowsFromSession(theirs) : startingRows(store.get('plans', myPlanId(partner.id)), partnerHistory), history).rows;
+  }
   const session = {
     id: newId('ses'),
     studentId,
     date: today,
     kind: kind || history[0]?.kind || 'strength',
     status: 'draft',
-    rows: startingRows(plan, history),
+    rows,
     bpSys: null,
     bpDia: null,
     hr: null,
@@ -64,9 +115,15 @@ export function openSession(studentId, kind) {
     note: '',
     coachSigned: false,
     studentSignature: null,
-    fromPlan: !!(plan && !plan.used && plan.rows?.length),
+    // A plan holding only this class's small goal is used up by this class too (2026-11-26).
+    fromPlan: !!(plan && !plan.used && (plan.rows?.length || plan.classGoal)),
   };
+  // 本堂小目標 (2026-11-26): written when planning, shown in class and on the student's report.
+  if (plan && !plan.used && plan.classGoal?.trim()) session.classGoal = plan.classGoal.trim();
   if (student?.demo) session.demo = true;
+  if (partner) session.pairWith = partner.id;
+  // Who taught it (2026-11-24): the record's teacher and signature, and later who may change the class.
+  if (me()) session.staffId = me().id;
   giveClassNumber(session, student);
   store.save('sessions', session);
   return session;
@@ -77,7 +134,8 @@ export function finishSession(session) {
   session.status = 'done';
   session.finishedAt = session.finishedAt || new Date().toISOString();
   store.save('sessions', session);
-  const plan = store.get('plans', session.studentId);
+  const staff = team();
+  const plan = store.get('plans', planIdFor(session.studentId, classTeacherId(session, staff), staff));
   if (session.fromPlan && plan && !plan.used) store.save('plans', { ...plan, used: true });
   rememberSwaps(session.rows, session.demo);
 }
@@ -86,16 +144,36 @@ export function finishSession(session) {
 export function settleOldDrafts() {
   const today = dateKey();
   for (const session of store.all('sessions')) {
+    // Another teacher's open class is closed on their own iPad (2026-11-26).
+    if (!mine(session)) continue;
     const action = resolveStaleDraft(session, today);
     if (action === 'finish') finishSession(session);
     if (action === 'discard') store.save('sessions', { ...session, deleted: true });
   }
 }
 
-export function recordView({ studentId, kind }) {
+export function recordView({ studentId, kind, sessionId }) {
   const student = store.get('students', studentId);
-  let session = openSession(studentId, kind);
-  const previous = doneSessions(store.all('sessions'), studentId).find((s) => s.id !== session.id);
+  // A class from an earlier day opens as a copy (2026-11-16). Nothing is stored or uploaded while it is changed;
+  // 存檔上傳 stores it once and sends it at once, so Drive never gets half-finished versions.
+  const original = sessionId ? store.get('sessions', sessionId) : null;
+  const editing = !!original && original.date !== dateKey();
+  if (editing && !mine(original)) return notMineClassView(original);
+  let session = editing ? JSON.parse(JSON.stringify(original)) : openSession(studentId, kind);
+  let dirty = false;
+  let uploadState = 'clean';
+  // Changes to a past class are kept on this iPad only (never sent) until 存檔上傳, so a closed tab loses nothing.
+  const drafts = () => ({ ...(store.getMeta('editDrafts', {}) || {}) });
+  const keepDraft = () => store.setMeta('editDrafts', { ...drafts(), [session.id]: { session: JSON.parse(JSON.stringify(session)), savedAt: Date.now() } });
+  const dropDraft = () => {
+    const all = drafts();
+    if (!all[session.id]) return;
+    delete all[session.id];
+    store.setMeta('editDrafts', all);
+  };
+  const previous = doneSessions(store.all('sessions'), studentId).find((s) => s.id !== session.id && s.date <= session.date);
+  // A 1:2 class: the two names sit at the top and one tap switches (2026-11-24). A past class is edited alone.
+  const pair = editing || session.date !== dateKey() ? null : todayPair(studentId);
   const undoStack = [];
   const firstOpenRow = Math.max(session.rows.findIndex((row) => row.sets.some((s) => !s.done)), 0);
   let selected = session.rows.length ? { row: firstOpenRow, set: firstOpenSet(session.rows[firstOpenRow]) } : null;
@@ -113,8 +191,10 @@ export function recordView({ studentId, kind }) {
   const vitalsFlags = h('button', { type: 'button', class: 'vital', onclick: () => setMode('vitals') });
   const noteButton = h('button', { type: 'button', class: 'vital', onclick: () => openNoteSheet() });
   const undoButton = h('button', { type: 'button', class: 'btn ghost undo', disabled: true, onclick: undo }, icon('undo'), h('span', {}, '復原'));
-  const finishButton = button(session.status === 'done' ? '更新完成' : '完成上課', () => openFinishSheet(), '');
-  const classChip = h('button', { type: 'button', class: 'class-chip', onclick: () => classNumberSheet(studentId, session, paintClassInfo) });
+  const finishButton = editing
+    ? h('button', { type: 'button', class: 'btn save-upload', onclick: () => confirmUpload() })
+    : button(session.status === 'done' ? '更新完成' : '完成上課', () => openFinishSheet(), '');
+  const classChip = h('button', { type: 'button', class: 'class-chip', disabled: editing, onclick: () => classNumberSheet(studentId, session, paintClassInfo) });
   const nextChip = h('button', { type: 'button', class: 'class-chip', onclick: () => nextDateSheet(studentId, paintClassInfo) });
   const guideText = h('span', { class: 'sr-only', role: 'status' });
   const addButton = h('button', { type: 'button', class: 'grid-add', 'aria-label': '加入動作', onclick: () => openPicker() }, icon('plus'), h('span', { class: 'grid-add-text' }, '加入動作'));
@@ -130,15 +210,112 @@ export function recordView({ studentId, kind }) {
     undoStack.push(JSON.stringify({ session, selected, mode: mode === 'vitals' ? 'set' : mode }));
     if (undoStack.length > UNDO_LIMIT) undoStack.shift();
     change();
-    store.save('sessions', session);
+    persist();
     undoButton.disabled = false;
+  }
+
+  /** Today's class is stored at every tap. A past class only marks that it has changes waiting for 存檔上傳. */
+  function persist() {
+    if (!editing) {
+      store.save('sessions', session);
+      return;
+    }
+    dirty = true;
+    uploadState = 'clean';
+    keepDraft();
+    paintSave();
+  }
+
+  function paintSave() {
+    if (!editing) return;
+    const [label, iconName, disabled] = dirty ? ['存檔上傳', 'sync', false]
+      : uploadState === 'uploading' ? ['上傳中…', 'sync', true]
+        : uploadState === 'uploaded' ? ['已上傳', 'check', true]
+          : uploadState === 'local' ? ['已存在 iPad', 'check', true]
+            : uploadState === 'pending' ? ['再上傳一次', 'sync', false]
+              : ['沒有修改', null, true];
+    finishButton.replaceChildren(iconName ? icon(iconName) : '', h('span', {}, label));
+    finishButton.disabled = disabled;
+    finishButton.classList.toggle('primary', dirty || uploadState === 'pending');
+    finishButton.classList.toggle('is-ready', dirty);
+    finishButton.classList.toggle('is-uploaded', !dirty && uploadState === 'uploaded');
+  }
+
+  function confirmUpload() {
+    if (!dirty && uploadState === 'pending') { upload(); return; }
+    openSheet('存檔並上傳', (close) => h('div', { class: 'stack' },
+      h('p', {}, `把 ${session.date.replaceAll('-', '/')} 這堂的修改存到 iPad，並上傳到公司 Google 雲端，取代雲端上原本的這一堂。`),
+      h('p', { class: 'muted' }, '上傳完成前請不要關閉工具。'),
+      h('div', { class: 'row-between' },
+        button('再看看', close, ''),
+        button('存檔上傳', () => { close(); upload(); }, 'primary'))));
+  }
+
+  async function upload() {
+    if (dirty) {
+      session.editedAt = new Date().toISOString();
+      // A separate copy is stored, so later changes on screen stay out of the saved class until the next 存檔上傳.
+      store.save('sessions', JSON.parse(JSON.stringify(session)));
+      dropDraft();
+      dirty = false;
+    }
+    uploadState = 'uploading';
+    paintSave();
+    const result = await uploadRecord('sessions', session.id);
+    uploadState = result === 'offline' ? 'pending' : result;
+    paintSave();
+    toast({
+      uploaded: '已上傳到雲端',
+      local: '已存在這台 iPad。還沒連 Google，所以沒有上傳。',
+      offline: '已存在 iPad，但現在沒有網路。連上網路後按「再上傳一次」。',
+      pending: '已存在 iPad，但上傳沒有成功。等一下再按「再上傳一次」。',
+    }[result]);
+  }
+
+  /** Leaving a past class with changes not uploaded asks first. The changes stay on this iPad unless thrown away. */
+  function leave(then) {
+    if (!dirty) { then(); return; }
+    openSheet('還沒存檔', (close) => h('div', { class: 'stack' },
+      h('p', {}, '這堂的修改暫存在這台 iPad，還沒上傳到雲端。'),
+      h('div', { class: 'stack' },
+        button('繼續修改', close, 'big primary'),
+        button('先離開，保留暫存', () => {
+          close();
+          toast('修改暫存在這台 iPad。紀錄清單會標「還沒存檔」，記得回來按「存檔上傳」。');
+          then();
+        }, ''),
+        holdButton('放棄修改', () => { dropDraft(); close(); then(); }, 'ghost danger-text'))));
+  }
+
+  /** A past class with changes left from last time offers to carry on with them. */
+  function offerDraft() {
+    const saved = drafts()[session.id];
+    if (!saved?.session) return;
+    const when = new Date(saved.savedAt);
+    const stamp = `${when.getMonth() + 1}/${when.getDate()} ${String(when.getHours()).padStart(2, '0')}:${String(when.getMinutes()).padStart(2, '0')}`;
+    openSheet('上次還沒存檔', (close) => h('div', { class: 'stack' },
+      h('p', {}, `這堂有上次改到一半的內容（${stamp} 暫存在這台 iPad），還沒上傳。要接著改嗎？`),
+      h('div', { class: 'stack' },
+        button('接著改', () => {
+          close();
+          session = JSON.parse(JSON.stringify(saved.session));
+          dirty = true;
+          uploadState = 'clean';
+          if (selected && (!session.rows[selected.row] || !session.rows[selected.row].sets[selected.set])) {
+            selected = session.rows.length ? { row: 0, set: 0 } : null;
+          }
+          buildGrid();
+          refresh();
+          paintSave();
+        }, 'big primary'),
+        holdButton('不要，用原本的', () => { dropDraft(); close(); }, 'ghost danger-text'))));
   }
 
   function undo() {
     if (!undoStack.length) return;
     dismissActionToast();
     ({ session, selected, mode } = JSON.parse(undoStack.pop()));
-    store.save('sessions', session);
+    persist();
     undoButton.disabled = undoStack.length === 0;
     if (selected && (!session.rows[selected.row] || !session.rows[selected.row].sets[selected.set])) {
       selected = session.rows.length ? { row: 0, set: 0 } : null;
@@ -225,7 +402,9 @@ export function recordView({ studentId, kind }) {
     classChip.replaceChildren(termRing(session.classNo, session.packageSize, false), h('span', {}, `${session.classNo}/${session.packageSize}`));
     classChip.setAttribute('aria-label', `今天是${classLabel(session.classNo, session.packageSize)}，點一下修正`);
     const text = nextDateText(store.get('students', studentId));
-    nextChip.replaceChildren(icon('today'), h('span', {}, text));
+    // 「下次」 is its own piece so a 1:2 class on an iPad mini can leave it out and keep one line (2026-11-24).
+    const word = text.match(/^下次\s?/)?.[0] || '';
+    nextChip.replaceChildren(icon('today'), h('span', {}, word && h('span', { class: 'next-word' }, word), text.slice(word.length)));
     nextChip.classList.toggle('is-unset', text.endsWith('未確認') || text.endsWith('？'));
     nextChip.setAttribute('aria-label', `${text}，點一下確認下次上課日期`);
   }
@@ -261,6 +440,8 @@ export function recordView({ studentId, kind }) {
       const swap = h('button', { type: 'button', class: 'grid-swap', 'aria-label': `換掉 ${row.name}`, onclick: () => openSwap(r) }, icon('swap'));
       const handle = dragHandle({ name: row.name, index: r, count: session.rows.length, getRow: () => rowEl, getList: () => tableBody, onMove: shiftRow });
       const rowEl = h('div', { class: 'grid-row' }, h('div', { class: 'grid-lead' }, handle, name, swap), sets);
+      // Swiping left shows 刪除 for the whole exercise; 復原 brings it back (2026-11-16).
+      swipeToDelete(rowEl, row.name, () => removeRowAt(r));
       tableBody.append(rowEl);
     });
     // The list keeps room for every exercise, so the whole class is visible without scrolling.
@@ -302,11 +483,13 @@ export function recordView({ studentId, kind }) {
     const { name } = cells[r];
     name.classList.toggle('is-selected', selected?.row === r);
     name.parentElement?.parentElement?.classList.toggle('is-current', selected?.row === r && mode !== 'vitals');
+    const media = rowMedia(store.all('photos'), session.id, row.id).length;
     const meta = [
       equipmentText(row),
       row.rpe ? `RPE ${row.rpe}` : '',
       painList(row).length ? `痛 ${painShort(row)}` : '',
       row.tags.length ? `${row.tags.length} 標籤` : '',
+      media ? `影像 ${media}` : '',
     ].filter(Boolean).join('・');
     // Long names get smaller type and a third line rather than being cut off.
     name.replaceChildren(h('span', { class: `grid-name-text${row.name.length > 26 ? ' is-long' : ''}` }, row.name), meta ? h('span', { class: 'grid-name-meta' }, meta) : '');
@@ -327,8 +510,8 @@ export function recordView({ studentId, kind }) {
     vitalsFlags.replaceChildren(h('span', { class: 'vital-label' }, '今天狀況'),
       h('span', { class: 'vital-value' }, marked.length ? marked.join('、') : '都正常'));
     noteButton.classList.toggle('is-marked', false);
-    noteButton.replaceChildren(h('span', { class: 'vital-label' }, '備註'),
-      h('span', { class: 'vital-value' }, session.note || session.special ? '已寫' : '點這裡寫'));
+    noteButton.replaceChildren(h('span', { class: 'vital-label' }, '小目標・備註'),
+      h('span', { class: 'vital-value' }, session.classGoal?.trim() || session.note || session.special ? '已寫' : '點這裡寫'));
   }
 
   /** Says in one sentence what to do now, so the screen never leaves the teacher guessing. */
@@ -336,6 +519,7 @@ export function recordView({ studentId, kind }) {
     if (mode === 'vitals') return '先量血壓和心跳，輸入完會自動跳下一格';
     if (!session.rows.length) return '先加入第一個動作';
     const row = selected && session.rows[selected.row];
+    if (editing && isAllDone()) return '改好後按右上角「存檔上傳」';
     if (isAllDone()) return `全部做完了，按右上角「${session.status === 'done' ? '更新完成' : '完成上課'}」`;
     if (!row) return '點一個動作開始';
     if (mode === 'feel') return `${row.name} 做完了，記一下費力和感受`;
@@ -351,8 +535,10 @@ export function recordView({ studentId, kind }) {
   function paintGuide() {
     const allDone = isAllDone();
     const anyDone = session.rows.some((row) => row.sets.some((s) => s.done));
-    finishButton.classList.toggle('primary', allDone);
-    finishButton.classList.toggle('is-ready', allDone && session.status !== 'done');
+    if (!editing) {
+      finishButton.classList.toggle('primary', allDone);
+      finishButton.classList.toggle('is-ready', allDone && session.status !== 'done');
+    }
     const vitalsDue = mode === 'vitals' || (session.status === 'draft' && !session.bpSys && !session.hr && !anyDone);
     vitalsBp.classList.toggle('is-next', vitalsDue);
     vitalsHr.classList.toggle('is-next', mode === 'vitals');
@@ -432,7 +618,7 @@ export function recordView({ studentId, kind }) {
       for (let s = selected.set; s < MAX_SETS; s++) paintCell(selected.row, s);
       renderPanel();
     };
-    return springControls(set.spring || '', update, commonSprings(store.all('sessions'), 4));
+    return springControls(set.spring || '', update, apparatusSprings(row), apparatusOf(row));
   }
 
   function addedOptions(type) {
@@ -458,7 +644,9 @@ export function recordView({ studentId, kind }) {
   /** The panel's first line: the exercise, the two tabs, and its own buttons, all on one row to leave room for the list. */
   function panelTop(row, sub, tools) {
     return h('div', { class: 'panel-top' },
-      h('div', { class: 'panel-title' }, h('strong', {}, row.name), sub && h('span', { class: 'muted' }, sub)),
+      h('div', { class: 'panel-title' }, h('strong', {}, row.name), sub && h('span', { class: 'muted' }, sub),
+        // The note written for it when planning (2026-11-26).
+        String(row.planNote || '').trim() && h('span', { class: 'panel-note' }, row.planNote.trim())),
       panelTabs(),
       tools && h('div', { class: 'panel-tools' }, tools));
   }
@@ -471,6 +659,16 @@ export function recordView({ studentId, kind }) {
     return [
       panelTop(row, set && `第${SET_NAMES[selected.set]}組・${planText}`, [
         handoutButton(row.exerciseId),
+        // Photo or video of this exercise and set, named and filed by itself (2026-11-17).
+        h('button', {
+          type: 'button',
+          class: 'btn swap-btn',
+          'aria-label': `拍攝 ${row.name}${set ? ` 第${SET_NAMES[selected.set]}組` : ''}`,
+          onclick: () => {
+            const r = selected.row;
+            captureForExercise(student, session, row, set ? selected.set : null, () => { if (session.rows[r] === row) paintName(r); });
+          },
+        }, icon('camera'), h('span', {}, '拍攝')),
         h('button', { type: 'button', class: 'btn swap-btn', onclick: () => openSwap(selected.row) }, icon('swap'), h('span', {}, '換動作')),
       ]),
       row.kind === 'strength' && equipmentControl(row, (equipment, band) => {
@@ -509,6 +707,8 @@ export function recordView({ studentId, kind }) {
           mutate(() => { set.done = false; });
           refresh();
         }, ''),
+        // Any set can go, down to one; the whole exercise goes with 移除動作 or a swipe (2026-11-16).
+        row.sets.length > 1 && holdButton('刪除這組', removeSet, 'ghost danger-text'),
         holdButton('移除動作', removeRow, 'ghost danger-text')),
     ];
   }
@@ -539,14 +739,30 @@ export function recordView({ studentId, kind }) {
         feelBox('備註', 'tag', chooserOptions(DEFAULT_TAGS, addedOptions('tag'), row.tags), row.tags, (v) => change(() => toggleIn(row.tags, v)),
           { className: 'is-wide feel-tags', extra: button('＋ 新增', () => openOptionSheet('tag', '備註標籤', DEFAULT_TAGS, row.tags), 'chip-btn chip-add') })),
       next !== -1 && h('button', { type: 'button', class: 'btn big primary pinned', onclick: () => tapRow(next) }, `下一個：${session.rows[next].name}`, icon('arrow')),
-      next === -1 && isAllDone() && h('button', { type: 'button', class: 'btn big primary pinned', onclick: () => openFinishSheet() }, session.status === 'done' ? '更新完成' : '完成上課', icon('arrow')),
+      next === -1 && isAllDone() && !editing && h('button', { type: 'button', class: 'btn big primary pinned', onclick: () => openFinishSheet() }, session.status === 'done' ? '更新完成' : '完成上課', icon('arrow')),
     ];
   }
 
+  function removeSet() {
+    const r = selected.row;
+    const row = session.rows[r];
+    if (row.sets.length <= 1) return;
+    const number = SET_NAMES[selected.set];
+    mutate(() => row.sets.splice(selected.set, 1));
+    selected = { row: r, set: Math.min(selected.set, row.sets.length - 1) };
+    refresh();
+    toast(`已刪除 ${row.name} 第${number}組`, { label: '復原', run: undo });
+  }
+
   function removeRow() {
-    const name = session.rows[selected.row].name;
-    mutate(() => session.rows.splice(selected.row, 1));
-    selected = session.rows.length ? { row: Math.min(selected.row, session.rows.length - 1), set: 0 } : null;
+    removeRowAt(selected.row);
+  }
+
+  function removeRowAt(r) {
+    const name = session.rows[r].name;
+    mutate(() => session.rows.splice(r, 1));
+    const at = selected ? (selected.row > r ? selected.row - 1 : selected.row) : 0;
+    selected = session.rows.length ? { row: Math.min(at, session.rows.length - 1), set: 0 } : null;
     mode = 'set';
     buildGrid();
     refresh();
@@ -581,11 +797,14 @@ export function recordView({ studentId, kind }) {
           h('div', { class: 'chips chips-4' }, STATUS_FLAGS.map(([flag, label]) => (flag === 'pain'
             ? button(painList(session.dayPain || {}).length ? `疼痛 ${painShort(session.dayPain)}` : label, () => openDayPain(draw),
               `chip-btn${session.flags.pain ? ' is-pain' : ''}`, { 'aria-pressed': session.flags.pain ? 'true' : 'false' })
-            : button(label, () => {
-              mutate(() => { session.flags[flag] = !session.flags[flag]; });
-              paintVitals();
-              draw();
-            }, 'chip-btn', { 'aria-pressed': session.flags[flag] ? 'true' : 'false' }))))));
+            : button(label, () => openStatusSheet(flag, label, draw), 'chip-btn', { 'aria-pressed': session.flags[flag] ? 'true' : 'false' })))),
+          statusLine()));
+    }
+
+    /** What was picked for 睡眠、飲食、心情, under the four checks, so the details show without opening them. */
+    function statusLine() {
+      const lines = ['sleep', 'diet', 'mood'].filter((key) => session.flags[key]).map((key) => statusText(session, key)).filter((text) => text.includes('（'));
+      return lines.length > 0 && h('p', { class: 'muted small status-details' }, lines.join('　'));
     }
 
     function key(digit) {
@@ -691,9 +910,11 @@ export function recordView({ studentId, kind }) {
   function openPainSheet(row) {
     openPainMap(`疼痛：${row.name}`, {
       scores: painScores(row),
+      partNotes: row.painPartNotes,
       note: row.painNote,
       onScores: (map) => mutate(() => setPainMap(row, map)),
-      onNote: (value) => { row.painNote = value; store.save('sessions', session); },
+      onPartNotes: (notes) => { row.painPartNotes = notes; persist(); },
+      onNote: (value) => { row.painNote = value; persist(); },
       onDone: refresh,
     });
   }
@@ -702,8 +923,9 @@ export function recordView({ studentId, kind }) {
   function openDayPain(after) {
     openPainMap('今天上課前的疼痛', {
       scores: painScores(session.dayPain),
+      partNotes: session.dayPain?.painPartNotes,
       note: session.dayPain?.painNote,
-      notePlaceholder: '例如：早上起床下背緊、走路膝蓋痛',
+      notePlaceholder: '例如：早上起床比較緊、走路才痛',
       onScores: (map) => {
         mutate(() => {
           session.dayPain = { ...(session.dayPain || {}) };
@@ -713,9 +935,81 @@ export function recordView({ studentId, kind }) {
         paintVitals();
         after();
       },
-      onNote: (value) => { session.dayPain = { ...(session.dayPain || {}), painNote: value }; store.save('sessions', session); },
+      onPartNotes: (notes) => { session.dayPain = { ...(session.dayPain || {}), painPartNotes: notes }; persist(); },
+      onNote: (value) => { session.dayPain = { ...(session.dayPain || {}), painNote: value }; persist(); },
       onDone: after,
     });
+  }
+
+  /**
+   * 睡眠、飲食、心情 in detail (2026-11-26, 各自可以再點進去選取細節和輸入備註). The tap marks it at once, as before,
+   * and opens what to pick and a note; 取消標記 takes the mark and its details off (held when there are details).
+   */
+  function openStatusSheet(flag, label, after) {
+    if (!session.flags[flag]) {
+      mutate(() => { session.flags[flag] = true; });
+      paintVitals();
+      after();
+    }
+    openSheet(`今天的${label}`, (close) => {
+      const status = h('p', { class: 'muted small', role: 'status' }, `已標記${label}有狀況。改了會自動儲存。`);
+      const saved = () => { status.textContent = '已自動儲存'; };
+      const chips = h('div', { class: 'chips' });
+      const note = h('textarea', { class: 'input', placeholder: '其他要記的，例如：昨晚加班到很晚', 'aria-label': `${label}的備註` });
+      note.value = statusDetail(session, flag).note;
+      const write = (items, text) => {
+        session.flagDetails = { ...(session.flagDetails || {}), [flag]: { items, note: text } };
+      };
+      const paint = () => {
+        const picked = statusDetail(session, flag).items;
+        chips.replaceChildren(...[...new Set([...STATUS_DETAILS[flag], ...picked])].map((item) => button(item, () => {
+          const items = statusDetail(session, flag).items;
+          const at = items.indexOf(item);
+          if (at === -1) items.push(item);
+          else items.splice(at, 1);
+          mutate(() => write(items, note.value));
+          saved();
+          paint();
+          paintVitals();
+        }, 'chip-btn', { 'aria-pressed': picked.includes(item) ? 'true' : 'false' })));
+        paintUnmark();
+      };
+      note.addEventListener('input', () => {
+        write(statusDetail(session, flag).items, note.value);
+        persist();
+        saved();
+        paintUnmark();
+      });
+      const unmark = () => {
+        mutate(() => {
+          session.flags[flag] = false;
+          if (session.flagDetails) {
+            session.flagDetails = { ...session.flagDetails };
+            delete session.flagDetails[flag];
+          }
+        });
+        close();
+      };
+      // Once something is picked or written, taking the mark off also takes that away, so it needs the held button.
+      const unmarkSlot = h('div', { class: 'stack' });
+      let held = null;
+      function paintUnmark() {
+        const detail = statusDetail(session, flag);
+        const hold = !!(detail.items.length || detail.note);
+        if (hold === held) return;
+        held = hold;
+        unmarkSlot.replaceChildren(hold
+          ? holdButton('取消標記', () => { unmark(); toast(`已取消${label}的標記`, { label: '復原', run: undo }); }, 'ghost')
+          : button(`${label}沒問題，取消標記`, unmark, 'ghost'));
+      }
+      paint();
+      return h('div', { class: 'stack' },
+        status,
+        chips,
+        h('div', { class: 'field' }, h('div', { class: 'stepper-label' }, '備註'), note),
+        button('完成', close, 'big primary'),
+        unmarkSlot);
+    }, { onClose: () => { paintVitals(); after(); } });
   }
 
   /** This student's earlier classes with this exercise, so the last numbers are one tap away. */
@@ -774,21 +1068,28 @@ export function recordView({ studentId, kind }) {
   }
 
   function openNoteSheet() {
-    openSheet('備註', (close) => {
+    openSheet('小目標與備註', (close) => {
+      const goal = h('textarea', { class: 'input class-goal-input', placeholder: '例：深蹲時膝蓋對準腳尖', 'aria-label': '本堂小目標，學生看得到' });
+      goal.value = session.classGoal || '';
       const special = h('input', { class: 'input', value: session.special || '', placeholder: '特殊狀況', 'aria-label': '特殊狀況' });
-      const note = h('textarea', { class: 'input note-area', 'aria-label': '備註' });
+      const note = h('textarea', { class: 'input note-area', 'aria-label': '備註', placeholder: '備註' });
       note.value = session.note || '';
       const save = () => {
+        session.classGoal = goal.value;
         session.special = special.value;
         session.note = note.value;
-        store.save('sessions', session);
+        persist();
         paintVitals();
+        paintBanner();
       };
+      goal.addEventListener('input', save);
       special.addEventListener('input', save);
       note.addEventListener('input', save);
       return h('div', { class: 'stack' },
-        h('p', { class: 'muted' }, '可以直接用 Apple Pencil 在框內手寫，iPad 會轉成文字。'),
-        special, note, button('完成', close, 'big primary'));
+        h('p', { class: 'muted' }, '改了會自動儲存。可以直接用 Apple Pencil 在框內手寫，iPad 會轉成文字。'),
+        h('div', { class: 'field' }, h('div', { class: 'stepper-label' }, '本堂小目標（學生看得到）'), goal),
+        h('div', { class: 'field' }, h('div', { class: 'stepper-label' }, '特殊狀況和備註（學生看不到）'), special, note),
+        button('完成', close, 'big primary'));
     });
   }
 
@@ -801,7 +1102,7 @@ export function recordView({ studentId, kind }) {
       return h('div', { class: 'stack-lg' },
         h('div', { class: 'stack' }, h('div', { class: 'stepper-label' }, '下次上課'), nextDateControl(studentId, paintClassInfo)),
         h('div', { class: 'stack' }, h('div', { class: 'stepper-label' }, '下次要注意的事'), notes),
-        h('div', { class: 'stack' },
+        h('div', { class: 'stack no-select' },
           h('div', { class: 'stepper-label' }, `教練簽名：${coachSignature ? '已帶入' : '已帶入姓名（可到設定存手寫簽名）'}`),
           h('div', { class: 'row-between' }, h('div', { class: 'stepper-label' }, '請學生在下面簽名'), button('重簽', () => canvas.clear(), 'ghost')),
           canvas.el),
@@ -816,29 +1117,44 @@ export function recordView({ studentId, kind }) {
         finishSession(session);
         store.save('students', { ...store.get('students', studentId), nextNotes: notes.value, isNew: false });
         close();
-        toast(`${student.name} 的紀錄已儲存`);
+        // In a 1:2 class the other student comes next, unless they are finished already.
+        const next = pair && !store.all('sessions').some((s) => s.studentId === pair.partner.id && s.date === session.date && s.status === 'done' && mine(s)) ? pair.partner : null;
+        toast(next ? `${student.name} 的紀錄已儲存，接著是 ${next.name}` : `${student.name} 的紀錄已儲存`);
         home();
         if (showReport) go('report', { studentId, sessionId: session.id });
+        else if (next) go('record', { studentId: next.id, kind: session.kind });
       }
     });
   }
 
   buildGrid();
 
-  const screen = h('div', { class: 'screen record' },
-    h('header', { class: 'topbar' },
-      backButton(),
-      h('h1', {}, student.name, h('small', {}, kindLabel(session.kind))),
-      h('div', { class: 'class-chips' }, classChip, nextChip),
-      h('div', { class: 'topbar-actions' },
-        button('總覽', () => go('overview', { studentId }), 'ghost'),
-        undoButton,
-        finishButton)),
-    (student.contraindications || student.nextNotes) && h('div', { class: 'banner' },
-      icon('warn'),
+  // 禁忌 and 注意 from the profile, and this class's small goal (2026-11-26), which can change in 小目標與備註.
+  const banner = h('div', { class: 'banner' });
+  function paintBanner() {
+    const warn = student.contraindications || student.nextNotes;
+    const goal = String(session.classGoal || '').trim();
+    banner.hidden = !warn && !goal;
+    banner.replaceChildren(icon(warn ? 'warn' : 'star'),
       h('div', {},
         student.contraindications && h('p', {}, `禁忌：${student.contraindications}`),
-        student.nextNotes && h('p', {}, `注意：${student.nextNotes}`))),
+        student.nextNotes && h('p', {}, `注意：${student.nextNotes}`),
+        goal && h('p', { class: 'banner-goal' }, `小目標：${goal}`)));
+  }
+  paintBanner();
+
+  const screen = h('div', { class: 'screen record' },
+    h('header', { class: `topbar${pair ? ' is-pair' : ''}` },
+      editing
+        ? h('button', { type: 'button', class: 'btn ghost back', 'aria-label': '返回', onclick: () => leave(back) }, icon('back'), h('span', {}, '返回'))
+        : backButton(),
+      pair ? pairSwitch(pair, student, session) : h('h1', {}, student.name, h('small', {}, editing ? `${session.date.slice(5).replace('-', '/')} 修改中` : kindLabel(session.kind))),
+      h('div', { class: 'class-chips' }, classChip, !editing && nextChip),
+      h('div', { class: 'topbar-actions' },
+        button('總覽', () => leave(() => go('overview', { studentId })), 'ghost'),
+        undoButton,
+        finishButton)),
+    banner,
     h('div', { class: 'vitals' }, vitalsBp, vitalsHr, vitalsFlags, noteButton),
     guideText,
     h('div', { class: 'record-main' },
@@ -851,44 +1167,107 @@ export function recordView({ studentId, kind }) {
 
   tableBody.parentElement.style.setProperty('--rows', String(Math.max(session.rows.length, 1)));
   refresh();
+  if (editing) {
+    paintSave();
+    offerDraft();
+    // A class stored earlier but never sent says so at once.
+    isWaiting('sessions', session.id).then((waiting) => {
+      if (waiting && !dirty && isConnected()) { uploadState = 'pending'; paintSave(); }
+    });
+  }
   return screen;
 }
 
-/** A drawing area for signatures. Stored small so each class stays a few kilobytes. */
+/**
+ * The two students of a 1:2 class, in the order of the calendar title. The one shown is pressed; tapping the other
+ * opens their class (started from the plan or last time on the first tap) without adding a step to 返回.
+ * A check marks a student already finished today.
+ */
+function pairSwitch(pair, student, session) {
+  const finished = (id) => store.all('sessions').some((s) => s.studentId === id && s.date === session.date && s.status === 'done' && mine(s));
+  const name = (who, current) => h('button', {
+    type: 'button',
+    class: 'pair-name',
+    'aria-pressed': current ? 'true' : 'false',
+    'aria-label': current ? `${who.name}，正在看` : `換到 ${who.name}`,
+    onclick: current ? null : () => swap('record', { studentId: who.id, kind: session.kind }),
+  }, h('span', { class: who.name.length > 4 ? 'is-long' : null }, who.name), finished(who.id) ? icon('check') : null);
+  const names = [name(student, true), name(pair.partner, false)];
+  return h('div', { class: 'pair-switch', role: 'group', 'aria-label': `一對二・${kindLabel(session.kind)}` },
+    h('h1', { class: 'sr-only' }, student.name),
+    ...(pair.first ? names : names.reverse()));
+}
+
+/**
+ * A drawing area for signatures. Stored small so each class stays a few kilobytes.
+ * 2026-11-23 (Apple Pencil kept missing strokes or selecting text): every touch on the pad is claimed so iOS
+ * never turns it into text selection, scrolling or handwriting-to-text; once the Pencil has been used, finger and
+ * palm touches are ignored; each move draws only its new piece (with the Pencil's in-between points), and a tap leaves a dot.
+ */
 export function signaturePad(initial) {
-  const WIDTH = 480;
-  const HEIGHT = 140;
+  const WIDTH = 600;
+  const HEIGHT = 200;
   const el = h('canvas', { class: 'signature', width: WIDTH, height: HEIGHT, 'aria-label': '簽名區' });
   const ctx = el.getContext('2d');
-  ctx.lineWidth = 2.5;
   ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
   ctx.strokeStyle = '#020300';
-  let drawing = false;
+  ctx.fillStyle = '#020300';
   let empty = !initial;
+  let stroke = null; // { id, last: [x, y] }
+  let penUsed = false;
   if (initial) {
     const image = new Image();
-    image.onload = () => ctx.drawImage(image, 0, 0);
+    // Signatures saved before 2026-11-23 are a wider 480×140: keep their shape.
+    image.onload = () => {
+      const scale = Math.min(WIDTH / image.width, HEIGHT / image.height);
+      ctx.drawImage(image, 0, (HEIGHT - image.height * scale) / 2, image.width * scale, image.height * scale);
+    };
     image.src = initial;
   }
   const point = (e) => {
     const rect = el.getBoundingClientRect();
     return [(e.clientX - rect.left) * (WIDTH / rect.width), (e.clientY - rect.top) * (HEIGHT / rect.height)];
   };
+  // A light Pencil touch reports little pressure; never let that make the line vanish.
+  const widthOf = (e) => (e.pointerType === 'pen' && e.pressure > 0 ? 2.2 + e.pressure * 2.2 : 3.2);
+  const claim = (e) => { if (e.cancelable) e.preventDefault(); };
+  for (const type of ['touchstart', 'touchmove', 'touchend']) el.addEventListener(type, claim, { passive: false });
+  el.addEventListener('selectstart', claim);
+  el.addEventListener('contextmenu', claim);
+
   el.addEventListener('pointerdown', (e) => {
-    drawing = true;
+    claim(e);
+    if (e.pointerType === 'pen') penUsed = true;
+    // The hand resting on the screen while signing with the Pencil.
+    else if (penUsed && e.pointerType === 'touch') return;
+    if (stroke && !(e.pointerType === 'pen' && stroke.type !== 'pen')) return;
+    try { el.setPointerCapture(e.pointerId); } catch { /* the pointer may already be gone */ }
+    const at = point(e);
+    stroke = { id: e.pointerId, type: e.pointerType, last: at };
     empty = false;
-    el.setPointerCapture(e.pointerId);
     ctx.beginPath();
-    ctx.moveTo(...point(e));
+    ctx.arc(at[0], at[1], widthOf(e) / 2, 0, Math.PI * 2);
+    ctx.fill();
   });
   el.addEventListener('pointermove', (e) => {
-    if (!drawing) return;
-    ctx.lineTo(...point(e));
-    ctx.stroke();
+    if (!stroke || e.pointerId !== stroke.id) return;
+    claim(e);
+    const events = e.getCoalescedEvents?.().length ? e.getCoalescedEvents() : [e];
+    for (const piece of events) {
+      const at = point(piece);
+      ctx.lineWidth = widthOf(piece);
+      ctx.beginPath();
+      ctx.moveTo(...stroke.last);
+      ctx.lineTo(...at);
+      ctx.stroke();
+      stroke.last = at;
+    }
   });
-  const stop = () => { drawing = false; };
+  const stop = (e) => { if (stroke && e.pointerId === stroke.id) stroke = null; };
   el.addEventListener('pointerup', stop);
   el.addEventListener('pointercancel', stop);
+  el.addEventListener('lostpointercapture', stop);
   return {
     el,
     clear: () => { ctx.clearRect(0, 0, WIDTH, HEIGHT); empty = true; },

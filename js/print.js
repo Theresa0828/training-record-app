@@ -1,8 +1,9 @@
 // Lays sessions out like the MRE005 paper form: three classes a page, eight rows, five sets.
 import { toast } from './dom.js';
 import * as store from './store.js';
-import { MAX_SETS, painText, rowDetails, setLoad } from './core.js';
+import { MAX_SETS, painNoteText, painText, rowDetails, setLoad } from './core.js';
 import { call, isConnected } from './sync.js';
+import { classTeacher, me } from './team.js';
 
 const PER_PAGE = 3;
 const ROWS = 8;
@@ -52,7 +53,7 @@ function sessionHtml(session, coachName, coachSignature) {
 <colgroup><col class="col-name">${'<col class="col-sub">'.repeat(MAX_SETS * 2)}<col class="col-note"><col class="col-note"></colgroup>
 <tr class="head"><td class="label">日期</td><td colspan="3">${y} / ${m} / ${d}</td><td class="label">血壓</td><td colspan="3">${escapeHtml(session.bpSys)} / ${escapeHtml(session.bpDia)} mmHg</td><td class="label">心跳</td><td colspan="2">${escapeHtml(session.hr)} bpm</td><td class="label">簽名</td>
 <td class="signs">${coach ? `<img src="${coach}" alt="教練簽名">` : escapeHtml(session.coachSigned ? coachName : '')}${studentSign ? `<img src="${studentSign}" alt="學生簽名">` : ''}</td></tr>
-<tr><td class="label">狀況</td><td colspan="12">${flag('pain', session.dayPain && painText(session.dayPain) ? `疼痛（${escapeHtml(painText(session.dayPain))}）` : '疼痛')} ${flag('sleep', '睡眠')} ${flag('diet', '飲食')} ${flag('mood', '心情')} ${session.special ? '☑' : '☐'}特殊狀況：${escapeHtml(session.special)}</td></tr>
+<tr><td class="label">狀況</td><td colspan="12">${flag('pain', session.dayPain && painText(session.dayPain) ? `疼痛（${escapeHtml([painText(session.dayPain), painNoteText(session.dayPain)].filter(Boolean).join('；'))}）` : '疼痛')} ${flag('sleep', '睡眠')} ${flag('diet', '飲食')} ${flag('mood', '心情')} ${session.special ? '☑' : '☐'}特殊狀況：${escapeHtml(session.special)}</td></tr>
 <tr class="head"><td class="name-head" colspan="1">動作</td><td colspan="2">（一）</td><td colspan="2">（二）</td><td colspan="2">（三）</td><td colspan="2">（四）</td><td colspan="2">（五）</td><td colspan="2">備註</td></tr>
 ${rowsHtml(session).replaceAll('class="note" rowspan', 'class="note" colspan="2" rowspan')}
 </table>`;
@@ -81,13 +82,13 @@ table.mre-foot { font-size: 8pt; }
 `;
 
 /** Pure layout, so it can be sent to Drive as-is. Every stored value is escaped. */
-export function buildFormHtml(student, sessions, coachName, coachSignature, form = {}) {
+export function buildFormHtml(student, sessions, coachName, coachSignature, form = {}, teacherOf = () => [coachName, coachSignature]) {
   const pages = [];
   const ordered = sessions.slice().sort((a, b) => a.date.localeCompare(b.date));
   for (let i = 0; i < ordered.length; i += PER_PAGE) {
     pages.push(`<div class="mre-page">
 <table class="mre-head"><tr><td class="mre-title">${escapeHtml(form.title)}</td><td class="mre-right">教練：${escapeHtml(coachName)}　學生：${escapeHtml(student.name)}</td></tr></table>
-${ordered.slice(i, i + PER_PAGE).map((s) => sessionHtml(s, coachName, coachSignature)).join('')}
+${ordered.slice(i, i + PER_PAGE).map((s) => sessionHtml(s, ...teacherOf(s))).join('')}
 <table class="mre-foot"><tr><td>${escapeHtml(form.footerLeft)}</td><td class="mre-right">${escapeHtml(form.footerRight)}</td></tr></table>
 </div>`);
   }
@@ -96,8 +97,12 @@ ${ordered.slice(i, i + PER_PAGE).map((s) => sessionHtml(s, coachName, coachSigna
 
 export async function exportPdf(student, sessions) {
   const connection = store.getMeta('connection');
-  const coachName = connection?.teacher || '';
-  const body = buildFormHtml(student, sessions, coachName, store.getMeta('coachSignature'), connection?.form);
+  const coachName = me()?.name || connection?.teacher || '';
+  // Each class shows the teacher who taught it once colleagues share the app (2026-11-24).
+  const body = buildFormHtml(student, sessions, coachName, store.getMeta('coachSignature'), connection?.form, (s) => {
+    const { name, signature } = classTeacher(s);
+    return [name, signature];
+  });
   if (isConnected() && navigator.onLine) {
     toast('PDF 製作中，約需幾秒');
     try {

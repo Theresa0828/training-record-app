@@ -15,6 +15,8 @@ const PATHS = {
   warn: 'M12 4l9 16H3zM12 10v4M12 17.5v.1',
   sync: 'M4 12a8 8 0 0113.7-5.7L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 01-13.7 5.7L4 15.5M4 20v-4.5h4.5',
   plus: 'M12 5v14M5 12h14',
+  pencil: 'M4 20l1-5L16 4l4 4L9 19zM14 6l4 4',
+  trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',
   up: 'M12 20V5M6 11l6-6 6 6',
   down: 'M12 4v15M6 13l6 6 6-6',
   flat: 'M4 12h16',
@@ -26,6 +28,9 @@ const PATHS = {
   star: 'M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z',
   hand: 'M8 12.5V6a1.5 1.5 0 013 0v5M11 11V4.5a1.5 1.5 0 013 0V11M14 11V6a1.5 1.5 0 013 0v7.5c0 4-2.5 7-6 7-2.4 0-4-1.2-5.4-3.4L3.9 13.6a1.5 1.5 0 012.4-1.8L8 13.5',
   tag: 'M3.5 12.5V4.5a1 1 0 011-1h8l8.5 8.5-9 9zM8 8v.1',
+  camera: 'M4 8.5a2 2 0 012-2h2.2L9.8 4h4.4l1.6 2.5H18a2 2 0 012 2V18a2 2 0 01-2 2H6a2 2 0 01-2-2zM12 16.5a3.5 3.5 0 100-7 3.5 3.5 0 000 7z',
+  video: 'M3 7.5a2 2 0 012-2h9a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2zM16 10.5l5-3v9l-5-3',
+  play: 'M8 5.5v13l10.5-6.5z',
   body: 'M12 7.5a2.25 2.25 0 100-4.5 2.25 2.25 0 000 4.5zM5 10h14M12 10v5M12 15l-3 6M12 15l3 6',
 };
 
@@ -37,34 +42,6 @@ export function icon(name, className = '') {
   const path = document.createElementNS(NS, 'path');
   path.setAttribute('d', PATHS[name]);
   svg.append(path);
-  return svg;
-}
-
-/** Share of sets completed, drawn as a ring with the number inside. */
-export function ring(percent) {
-  const RADIUS = 26;
-  const length = 2 * Math.PI * RADIUS;
-  const svg = document.createElementNS(NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 64 64');
-  svg.setAttribute('class', 'ring');
-  svg.setAttribute('role', 'img');
-  svg.setAttribute('aria-label', `完成 ${percent}%`);
-  const circle = (className) => {
-    const c = document.createElementNS(NS, 'circle');
-    c.setAttribute('cx', 32);
-    c.setAttribute('cy', 32);
-    c.setAttribute('r', RADIUS);
-    c.setAttribute('class', className);
-    return c;
-  };
-  const value = circle('ring-value');
-  value.setAttribute('stroke-dasharray', `${(length * percent) / 100} ${length}`);
-  const text = document.createElementNS(NS, 'text');
-  text.setAttribute('x', 32);
-  text.setAttribute('y', 37);
-  text.setAttribute('text-anchor', 'middle');
-  text.textContent = `${percent}%`;
-  svg.append(circle('ring-track'), value, text);
   return svg;
 }
 

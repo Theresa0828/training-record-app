@@ -1,6 +1,6 @@
 // How a past class is shown: on the overview's list and beside the plan for reference.
 import { h } from './dom.js';
-import { classLabel, isBpFlagged, painText, rowDetails, setText } from './core.js';
+import { classLabel, isBpFlagged, painNoteText, painText, rowDetails, setText, statusText } from './core.js';
 import { kindLabel } from './today.js';
 import { icon } from './icons.js';
 
@@ -10,7 +10,8 @@ export function sessionTitle(session) {
   return `${session.date.replaceAll('-', '/')}・${kindLabel(session.kind)}${session.classNo ? `・${classLabel(session.classNo, session.packageSize)}` : ''}`;
 }
 
-export function sessionTable(session) {
+/** `extra(row)` adds something under an exercise, such as its photos and videos on the overview's record. */
+export function sessionTable(session, extra = null) {
   return h('div', { class: 'stack-sm' }, session.rows.map((row) => {
     const missed = row.sets.filter((s) => !s.done).length;
     const details = rowDetails(row).join('・');
@@ -19,7 +20,8 @@ export function sessionTable(session) {
         h('strong', {}, row.name),
         h('span', { class: 'history-sets' }, row.sets.map((set) => h('span', { class: set.done ? '' : 'set-missed' }, setText(row, set))))),
       missed > 0 && h('span', { class: 'chip chip-alert' }, `${missed} 組未完成`),
-      details && h('div', { class: 'muted small' }, details));
+      details && h('div', { class: 'muted small' }, details),
+      extra?.(row));
   }));
 }
 
@@ -30,10 +32,12 @@ export function sessionFacts(session) {
     session.hr ? `心跳 ${session.hr}` : '',
   ].filter(Boolean).join('・');
   const flags = Object.entries(FLAG_NAMES).filter(([key]) => session.flags?.[key])
-    .map(([key, name]) => (key === 'pain' && session.dayPain && painText(session.dayPain) ? `疼痛（${painText(session.dayPain)}）` : name));
+    .map(([key, name]) => (key === 'pain' ? (session.dayPain && painText(session.dayPain) ? `疼痛（${painText(session.dayPain)}）` : name) : statusText(session, key)));
   return [
+    String(session.classGoal || '').trim() && h('p', {}, `本堂小目標：${session.classGoal.trim()}`),
     vitals && h('p', { class: 'muted' }, vitals),
     flags.length > 0 && h('p', {}, `當天狀況：${flags.join('、')}`),
+    session.dayPain && painNoteText(session.dayPain) && h('p', {}, `上課前疼痛附註：${painNoteText(session.dayPain)}`),
     session.special && h('p', {}, `特殊狀況：${session.special}`),
     session.note && h('p', {}, `備註：${session.note}`),
   ].filter(Boolean);

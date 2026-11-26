@@ -3,10 +3,10 @@ import * as store from './store.js';
 import { dateKey, makeRow, setPainMap } from './core.js';
 
 const DEMO_PILATES = [
-  { id: 'demo_ex_1', name: 'Footwork', group: 'Reformer', kind: 'pilates', tags: { region: '下肢', posture: '仰躺', focus: ['穩定', '肌力'], level: 1, muscles: ['股四頭肌', '臀肌'], family: '腳踩踏' } },
-  { id: 'demo_ex_2', name: 'Hundred', group: 'Reformer', kind: 'pilates', tags: { region: '核心', posture: '仰躺', focus: ['穩定', '協調'], level: 2, muscles: ['腹肌'], family: '捲腹' } },
-  { id: 'demo_ex_3', name: 'Elephant', group: 'Reformer', kind: 'pilates', tags: { region: '全身', posture: '站姿', focus: ['活動度', '穩定'], level: 1, muscles: ['腹肌', '腿後肌'], family: '推拉車台' } },
-  { id: 'demo_ex_4', name: 'Swan', group: 'Arc Barrel', kind: 'pilates', tags: { region: '脊椎', posture: '俯趴', focus: ['活動度', '肌力'], level: 2, muscles: ['背伸肌'], family: '伸展脊椎' } },
+  { id: 'demo_ex_1', name: 'Footwork', group: 'Reformer', kind: 'pilates', tags: { region: '下肢', posture: '仰躺', stability: ['軀幹中立', '下肢'], mobility: ['髖', '膝'], focus: [], level: 1, muscles: ['股四頭肌', '臀肌'], family: '腳踩踏' } },
+  { id: 'demo_ex_2', name: 'Hundred', group: 'Reformer', kind: 'pilates', tags: { region: '核心', posture: '仰躺', stability: ['軀幹屈曲', '肩胛'], mobility: ['髖'], focus: ['協調'], level: 2, muscles: ['腹肌'], family: '捲腹' } },
+  { id: 'demo_ex_3', name: 'Elephant', group: 'Reformer', kind: 'pilates', tags: { region: '全身', posture: '站姿', stability: ['軀幹中立', '肩胛'], mobility: ['骨盆'], focus: [], level: 1, muscles: ['腹肌', '腿後肌'], family: '推拉車台' } },
+  { id: 'demo_ex_4', name: 'Swan', group: 'Arc Barrel', kind: 'pilates', tags: { region: '脊椎', posture: '俯趴', stability: ['軀幹伸展', '肩胛'], mobility: ['脊椎伸展', '肩'], focus: [], level: 2, muscles: ['背伸肌'], family: '伸展脊椎' } },
 ];
 
 function strength(name) {
@@ -34,7 +34,12 @@ function session(id, studentId, date, kind, rows, extra = {}) {
 }
 
 export function loadDemo() {
-  for (const exercise of DEMO_PILATES) store.saveFromSync('exercises', { ...exercise, demo: true, updatedAt: 1 });
+  // Kept only so the sample class can show its exercise names; the library hides them (store.isSamplePilates).
+  // One already linked to a handout exercise is the teacher's now, so it is left alone.
+  for (const exercise of DEMO_PILATES) {
+    if (store.get('exercises', exercise.id)?.handoutId) continue;
+    store.saveFromSync('exercises', { ...exercise, demo: true, updatedAt: 1 });
+  }
 
   store.saveFromSync('students', {
     id: 'demo_s1', name: '示範學員 A', aliases: [], demo: true, updatedAt: 1,
@@ -43,6 +48,25 @@ export function loadDemo() {
     bodyComp: [
       { date: dayOffset(-100), weight: 63.4, fat: 28.2, muscle: 23.1 },
       { date: dayOffset(-10), weight: 62.6, fat: 26.9, muscle: 23.8 },
+    ],
+    assessments: [
+      {
+        id: 'demo_as1', date: dayOffset(-35), createdAt: 1, summary: '下蹲時左膝會往內倒、骨盆往前翻，所以爬樓梯膝蓋容易痛。先練臀部出力和核心穩定。',
+        problems: [
+          { id: 'demo_pb1', text: '深蹲膝內夾', parts: ['左膝'], status: 'open' },
+          { id: 'demo_pb2', text: '骨盆前傾', parts: ['骨盆', '下背'], status: 'open' },
+          { id: 'demo_pb3', text: '踝背屈不足', parts: ['左踝'], status: 'open' },
+        ],
+      },
+      {
+        id: 'demo_as2', date: dayOffset(-5), createdAt: 2, summary: '左膝往內倒比上次少，腳踝也比較能彎。接下來加單腳的練習，讓兩邊一樣穩。',
+        problems: [
+          { id: 'demo_pb1', text: '深蹲膝內夾', parts: ['左膝'], status: 'better', carried: true },
+          { id: 'demo_pb2', text: '骨盆前傾', parts: ['骨盆', '下背'], status: 'open', carried: true },
+          { id: 'demo_pb3', text: '踝背屈不足', parts: ['左踝'], status: 'solved', carried: true },
+          { id: 'demo_pb4', text: '單腳站骨盆下沉', parts: [], status: 'open' },
+        ],
+      },
     ],
   });
   store.saveFromSync('students', {
@@ -84,9 +108,23 @@ export function loadDemo() {
     return row;
   };
   store.saveFromSync('sessions', session('demo_b1', 'demo_s2', dayOffset(-5), 'pilates', [
-    pilatesRow(DEMO_PILATES[0], '2r1b m', 10), pilatesRow(DEMO_PILATES[1], '1r1b', 10),
+    pilatesRow(DEMO_PILATES[0], '2r1b', 10), pilatesRow(DEMO_PILATES[1], '1r1b', 10),
     pilatesRow(DEMO_PILATES[2], '1r1y', 8), pilatesRow(DEMO_PILATES[3], '', 6),
   ], { classNo: 23, packageSize: 24 }));
+
+  // A 1:2 class (2026-11-24): the same exercises, each with their own weights. D came once while E was on 病假,
+  // so the pair's next class carries on from D's count.
+  store.saveFromSync('students', { id: 'demo_s4', name: '示範學員 D', aliases: [], demo: true, updatedAt: 1, goal: '和家人一起練，維持肌力', contraindications: '', nextNotes: '' });
+  store.saveFromSync('students', { id: 'demo_s5', name: '示範學員 E', aliases: [], demo: true, updatedAt: 1, goal: '改善肩頸緊繃', contraindications: '右肩夾擠，避免過頭推', nextNotes: '' });
+  const pairRows = (w1, w2) => {
+    const fallback = { id: 'demo_ex_s', name: '深蹲', kind: 'strength' };
+    const rows = [doneRow(squat || fallback, w1, 10), doneRow(row1 || fallback, w2, 12)];
+    rows[0].equipment = '壺鈴';
+    return rows;
+  };
+  store.saveFromSync('sessions', session('demo_p1', 'demo_s4', dayOffset(-14), 'strength', pairRows(14, 27.5), { classNo: 2, packageSize: 12, pairWith: 'demo_s5' }));
+  store.saveFromSync('sessions', session('demo_p2', 'demo_s5', dayOffset(-14), 'strength', pairRows(6, 12.5), { classNo: 2, packageSize: 12, pairWith: 'demo_s4' }));
+  store.saveFromSync('sessions', session('demo_p3', 'demo_s4', dayOffset(-7), 'strength', pairRows(16, 30), { classNo: 3, packageSize: 12 }));
 
   const today = dayOffset(0);
   store.replaceEvents([
@@ -94,14 +132,27 @@ export function loadDemo() {
     { id: 'demo_e2', date: today, time: '11:00', student: '示範學員 B', kind: 'pilates', demo: true },
     { id: 'demo_e3', date: today, time: '14:00', student: '示範學員 C', kind: 'strength', demo: true },
     { id: 'demo_e4', date: dayOffset(2), time: '10:00', student: '示範學員 A', kind: 'strength', demo: true },
+    { id: 'demo_e5#1', group: 'demo_e5', date: today, time: '15:00', student: '示範學員 D', kind: 'strength', demo: true },
+    { id: 'demo_e5#2', group: 'demo_e5', date: today, time: '15:00', student: '示範學員 E', kind: 'strength', demo: true },
+    { id: 'demo_e6', date: today, time: '16:00', student: '示範學員 F', kind: 'pilates', change: '病假', demo: true },
+    { id: 'demo_e7#1', group: 'demo_e7', date: dayOffset(3), time: '15:00', student: '示範學員 D', kind: 'strength', demo: true },
+    { id: 'demo_e7#2', group: 'demo_e7', date: dayOffset(3), time: '15:00', student: '示範學員 E', kind: 'strength', demo: true },
   ]);
   store.setMeta('demoLoaded', true);
 }
 
 export function clearDemo() {
+  // Photos taken while trying the app on a sample student go with that student, before they could ever upload.
+  for (const photo of store.allIncludingDeleted('photos')) {
+    if (store.get('students', photo.studentId)?.demo) {
+      store.removeLocal('photos', photo.id);
+      store.removePhotoBlob(photo.id).catch(() => {});
+    }
+  }
   for (const collection of ['students', 'exercises', 'sessions', 'plans', 'events']) {
     for (const record of store.all(collection)) {
-      if (record.demo) store.removeLocal(collection, record.id);
+      // A sample exercise linked to a handout is part of the handout library now: keep it.
+      if (record.demo && !(collection === 'exercises' && record.handoutId)) store.removeLocal(collection, record.id);
     }
   }
   store.setMeta('demoLoaded', false);

@@ -97,6 +97,12 @@ export function back(fallback = 'today') {
   paint('back');
 }
 
+/** Replaces the current screen without adding a step back, e.g. switching between the two students of a 1:2 class. */
+export function swap(name, params = {}) {
+  current = { name, params };
+  paint('fade');
+}
+
 /** Returns to the home screen and forgets the path taken to get there. */
 export function home() {
   history.length = 0;
@@ -135,12 +141,13 @@ export function currentView() {
 }
 
 /** Slides up a panel over the current view. Returns a function that closes it. */
-export function openSheet(title, build, { wide = false } = {}) {
+export function openSheet(title, build, { wide = false, onClose = null } = {}) {
   const root = document.getElementById('sheet-root');
   let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;
+    onClose?.();
     // It stops taking taps right away, so the exit animation can never catch a finger.
     overlay.classList.add('closing');
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -254,19 +261,107 @@ export function installTapGuard() {
   document.addEventListener('gesturestart', (e) => e.preventDefault());
 }
 
-/** Lifts sheets above the on-screen keyboard, which iOS does not account for. */
+/**
+ * Keeps whatever is being typed above the on-screen keyboard, which iOS does not account for.
+ * Sheets shrink to the part of the screen the keyboard leaves free, the page gets room to scroll,
+ * and the focused field is scrolled into that free part.
+ */
+const TYPED = 'input:not([type="file"]):not([type="date"]):not([type="checkbox"]):not([type="radio"]), textarea, [contenteditable="true"]';
+
+function scrollParent(el) {
+  for (let node = el.parentElement; node; node = node.parentElement) {
+    const style = getComputedStyle(node);
+    if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight) return node;
+  }
+  return document.getElementById('app');
+}
+
+export function revealField(el, viewport = window.visualViewport) {
+  if (!el?.matches?.(TYPED)) return;
+  const box = scrollParent(el);
+  if (!box) return;
+  const freeTop = Math.max(box.getBoundingClientRect().top, viewport ? viewport.offsetTop : 0) + 12;
+  const freeBottom = Math.min(box.getBoundingClientRect().bottom, viewport ? viewport.offsetTop + viewport.height : window.innerHeight) - 12;
+  const rect = el.getBoundingClientRect();
+  // A tall note box only needs its top lines showing; the caret is near the top while writing.
+  const bottom = Math.min(rect.bottom, rect.top + 120);
+  if (bottom > freeBottom) box.scrollTop += bottom - freeBottom;
+  else if (rect.top < freeTop) box.scrollTop -= freeTop - rect.top;
+}
+
+/**
+ * 每次點輸入欄位鍵盤都跳不出來 (2026-11-26): with Apple Pencil and iPad's 隨手寫 (Scribble) on, a field tapped with the
+ * pencil gets iPad's handwriting palette instead of the keyboard. That is iPad's own behaviour, which a page cannot
+ * change, so the first time it happens on this iPad a note says what to do: write in the box, or tap it with a finger.
+ */
+const PEN_HINT_KEY = 'penFieldHint';
+export function installPenHint() {
+  let penAt = -Infinity;
+  document.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'pen' && e.target?.closest?.(TYPED)) penAt = performance.now();
+  }, true);
+  document.addEventListener('focusin', (e) => {
+    const field = e.target;
+    if (!field?.matches?.(TYPED) || performance.now() - penAt > 1000) return;
+    try { if (localStorage.getItem(PEN_HINT_KEY)) return; } catch { return; }
+    setTimeout(() => {
+      // A keyboard at the bottom shrinks the part of the page that shows; the handwriting palette does not.
+      const viewport = window.visualViewport;
+      const covered = viewport ? window.innerHeight - viewport.height - viewport.offsetTop : 0;
+      if (covered > 120 || document.activeElement !== field) return;
+      try { localStorage.setItem(PEN_HINT_KEY, '1'); } catch { /* shown again next time */ }
+      toast('用 Apple Pencil 點欄位，可以直接在框裡寫字；要打字，用手指點一下欄位就會出現鍵盤。', { label: '知道了', run: () => {} });
+    }, 900);
+  });
+}
+
 export function installKeyboardLift() {
   const viewport = window.visualViewport;
   if (!viewport) return;
+  const root = document.documentElement.style;
+  let lastCovered = 0;
+  // iPad Chrome and Safari ignore touch-action for a two-finger pinch; their own gesture events can stop it (2026-11-23).
+  for (const type of ['gesturestart', 'gesturechange']) document.addEventListener(type, (e) => e.preventDefault(), { passive: false });
+  // A second finger moving is always a pinch here (nothing in the app uses two fingers), so it never reaches the browser.
+  document.addEventListener('touchmove', (e) => { if (e.touches.length > 1) e.preventDefault(); }, { passive: false });
+  // If the page still ends up zoomed in (seen on iPad 2026-11-23, about 7 %), rewriting the viewport tag makes iOS
+  // apply its limits again and return to normal size. Not while typing, when the keyboard is what shrinks the view.
+  const meta = document.querySelector('meta[name="viewport"]');
+  const baseViewport = meta?.content || '';
+  let unzooming = false;
+  const unzoom = () => {
+    if (!meta || unzooming || (viewport.scale || 1) <= 1.01 || document.activeElement?.matches?.(TYPED)) return;
+    unzooming = true;
+    meta.content = `${baseViewport}, minimum-scale=1, user-scalable=no`;
+    setTimeout(() => { meta.content = baseViewport; unzooming = false; }, 400);
+  };
+  let unzoomTimer = 0;
+  const unzoomSoon = () => { clearTimeout(unzoomTimer); unzoomTimer = setTimeout(unzoom, 250); };
+  document.addEventListener('touchend', (e) => { if (!e.touches.length) unzoomSoon(); }, { passive: true });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') unzoomSoon(); });
   const update = () => {
-    const covered = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop);
-    document.documentElement.style.setProperty('--keyboard', `${covered}px`);
+    if ((viewport.scale || 1) > 1.01) unzoomSoon();
+    // A page left zoomed in shrinks the visual viewport too; that is not a keyboard, so no room is made for one.
+    const zoomed = (viewport.scale || 1) > 1.01;
+    const covered = zoomed ? 0 : Math.max(0, Math.round(window.innerHeight - viewport.height - viewport.offsetTop));
+    root.setProperty('--keyboard', `${covered}px`);
+    root.setProperty('--vv-top', `${Math.max(0, Math.round(viewport.offsetTop))}px`);
+    root.setProperty('--vv-height', `${Math.round(viewport.height)}px`);
     // iPad leaves the whole page pushed up after the keyboard closes; put it back.
     if (!covered && (window.scrollY || document.documentElement.scrollTop)) window.scrollTo(0, 0);
+    if (covered && covered !== lastCovered) requestAnimationFrame(() => revealField(document.activeElement, viewport));
+    lastCovered = covered;
   };
+  document.addEventListener('focusin', (e) => {
+    if (!e.target?.matches?.(TYPED)) return;
+    // The keyboard takes a moment to slide up, and Chrome on iPad does not always report it at once.
+    for (const wait of [60, 350, 700]) setTimeout(() => { update(); revealField(document.activeElement, viewport); }, wait);
+  });
   document.addEventListener('focusout', () => setTimeout(() => {
     if (!document.activeElement || document.activeElement === document.body) window.scrollTo(0, 0);
+    update();
   }, 100));
   viewport.addEventListener('resize', update);
   viewport.addEventListener('scroll', update);
+  update();
 }

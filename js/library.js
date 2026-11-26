@@ -1,8 +1,9 @@
 import { h, button, holdButton, tabBar, openSheet, toast, refreshView } from './dom.js';
 import * as store from './store.js';
 import {
-  newId, APPARATUS, usageCounts, searchExercises, commonExercises, swapOptions, learnAlternative,
-  PILATES_REGIONS, PILATES_POSTURES, PILATES_FOCUS, PILATES_LEVELS, cleanPilatesTags, pilatesTagText, filterPilates, pilatesSteps,
+  newId, APPARATUS, BODY_GROUPS, exerciseGroups, withGroups, usageCounts, searchExercises, commonExercises, swapOptions, learnAlternative,
+  PILATES_REGIONS, PILATES_POSTURES, PILATES_FOCUS, PILATES_STABILITY, PILATES_MOBILITY, PILATES_LIST_KEYS, PILATES_LEVELS, cleanPilatesTags, pilatesTagText, filterPilates, pilatesSteps,
+  STRENGTH_PATTERNS, PLANE_PATTERNS, STRENGTH_PLANES, STRENGTH_SIDES, MUSCLES, cleanStrengthTags, strengthTagText, filterStrength,
 } from './core.js';
 import { handoutSheet, importHandoutSheet } from './handout.js';
 
@@ -16,7 +17,8 @@ function byKind(kind) {
 }
 
 function groupsOf(items, kind) {
-  const seen = new Set(items.map((item) => item.group || '其他'));
+  const seen = new Set(kind === 'strength' ? BODY_GROUPS : []);
+  for (const item of items) for (const group of kind === 'strength' ? exerciseGroups(item) : [item.group || '其他']) seen.add(group);
   if (kind === 'pilates') for (const apparatus of APPARATUS) seen.add(apparatus);
   return [...seen];
 }
@@ -24,63 +26,146 @@ function groupsOf(items, kind) {
 /** A name with its classification underneath, so similar Pilates names can be told apart. */
 function exerciseLabel(exercise, prefix = '') {
   // The apparatus comes first, because the same name exists on several (Beats on Reformer and on Chair).
-  const tags = exercise.kind === 'pilates' ? [exercise.group, pilatesTagText(exercise.tags)].filter(Boolean).join('・') : '';
+  const tags = exercise.kind === 'pilates' ? [exercise.group, pilatesTagText(exercise.tags)].filter(Boolean).join('・') : strengthTagText(exercise.tags) || '未分類';
   return [h('span', { class: 'pick-name' }, `${prefix}${exercise.name}`), tags && h('small', { class: 'pick-tags' }, tags)];
 }
 
-const FILTER_ROWS = [['region', '部位', PILATES_REGIONS], ['posture', '姿勢', PILATES_POSTURES], ['focus', '重點', PILATES_FOCUS], ['level', '程度', PILATES_LEVELS]];
+// How the Pilates filters are laid out, so the right chip is found in a second (docs/設計規範.md B-15):
+// short fields share a row, chips sit in body order in small groups, and a repeated word such as
+// 軀幹 is written once in front of its choices. A value missing from this layout still shows, at the end.
+const FILTER_LAYOUT = [
+  [{ key: 'apparatus', label: '器材' }, { key: 'level', label: '程度', groups: [PILATES_LEVELS] }],
+  [{ key: 'region', label: '部位', groups: [['肩臂', '脊椎', '核心', '下肢', '全身']] }, { key: 'focus', label: '重點', groups: [PILATES_FOCUS] }],
+  [{ key: 'posture', label: '姿勢', groups: [['仰躺', '俯趴', '側躺'], ['坐姿', '跪姿', '四足'], ['平板', '站姿', '弓箭步']] }],
+  [{ key: 'stability', label: '穩定', all: PILATES_STABILITY, groups: [{ prefix: '軀幹', values: ['軀幹中立', '軀幹屈曲', '軀幹伸展', '軀幹旋轉', '軀幹側彎'] }, ['肩胛', '手臂'], ['骨盆', '下肢']] }],
+  [{ key: 'mobility', label: '活動度', all: PILATES_MOBILITY, groups: [{ prefix: '脊椎', values: ['脊椎屈曲', '脊椎伸展', '脊椎旋轉', '脊椎側彎'] }, ['脊椎'], ['肩胛', '肩', '肘'], ['骨盆', '髖', '膝', '踝']] }],
+];
 
 function emptyFilters() {
-  return { region: '', posture: '', focus: '', level: '', apparatus: '' };
+  return { region: '', posture: '', stability: '', mobility: '', focus: '', level: '', apparatus: '' };
+}
+
+// Strength filters (2026-11-24): 部位, then 類別 with 方向 beside it once a push or pull is chosen, then 單雙側.
+function strengthLayout(filters) {
+  return [
+    [{ key: 'part', label: '部位', groups: [BODY_GROUPS] }],
+    [{ key: 'pattern', label: '類別', groups: [STRENGTH_PATTERNS.slice(0, 4), STRENGTH_PATTERNS.slice(4)] },
+      ...(PLANE_PATTERNS.includes(filters.pattern) ? [{ key: 'plane', label: '方向', groups: [STRENGTH_PLANES] }] : [])],
+    [{ key: 'side', label: '單雙側', groups: [STRENGTH_SIDES] }],
+  ];
+}
+
+function emptyStrengthFilters() {
+  return { part: '', pattern: '', plane: '', side: '' };
+}
+
+function strengthHas(items, key, value) {
+  if (key === 'part') return items.some((e) => exerciseGroups(e).includes(value));
+  if (key === 'pattern') return items.some((e) => (e.tags?.patterns || []).includes(value));
+  return items.some((e) => e.tags?.[key] === value);
 }
 
 /**
- * Rows of filters for Pilates: 部位, 姿勢, 重點, 程度 and, once there is more than one, 器材.
+ * Rows of filters for Pilates: 部位, 姿勢, 穩定, 活動度, 重點, 程度 and, once there is more than one, 器材.
  * One tap per row narrows the list, so a suitable exercise is a few taps away. Only values in use are offered.
  */
 function pilatesFinder(items, filters, onChange, renderList) {
-  const has = (key, value) => items.some((e) => (key === 'focus' ? (e.tags?.focus || []).includes(value) : e.tags?.[key] === value));
+  return finder('pilates', items, filters, onChange, renderList);
+}
+
+function finder(kind, items, filters, onChange, renderList) {
+  const strength = kind === 'strength';
+  const has = strength
+    ? (key, value) => strengthHas(items, key, value)
+    : (key, value) => items.some((e) => (PILATES_LIST_KEYS.includes(key) ? (e.tags?.[key] || []).includes(value) : e.tags?.[key] === value));
   const valueOf = (key, label) => (key === 'level' ? PILATES_LEVELS.indexOf(label) + 1 : label);
-  const rows = FILTER_ROWS
-    .map(([key, label, values]) => [key, label, values.filter((value) => has(key, valueOf(key, value)))])
-    .filter(([, , values]) => values.length);
-  const apparatus = [...new Set(items.map((e) => e.group).filter(Boolean))];
-  if (apparatus.length > 1) rows.push(['apparatus', '器材', apparatus]);
-  const active = Object.values(filters).some(Boolean);
-  const matches = filterPilates(items, filters);
-  return h('section', { class: 'finder' },
-    rows.map(([key, label, values]) => h('div', { class: 'finder-row', role: 'group', 'aria-label': label },
+  const apparatus = [...new Set(items.map((e) => e.group).filter(Boolean))].sort();
+  const chip = (key, value, text = value, cls = 'chip-btn') => {
+    const wanted = valueOf(key, value);
+    return button(text, () => {
+      filters[key] = filters[key] === wanted ? '' : wanted;
+      // A direction only means something for a push or pull.
+      if (key === 'pattern' && !PLANE_PATTERNS.includes(filters.pattern)) filters.plane = '';
+      onChange();
+    }, cls,
+      { 'aria-pressed': filters[key] === wanted ? 'true' : 'false', 'aria-label': value });
+  };
+  // Each field: its groups with only the values some exercise has; empty groups and fields drop out.
+  const field = ({ key, label, groups, all }) => {
+    if (key === 'apparatus') groups = apparatus.length > 1 ? [apparatus] : [];
+    const placed = new Set(groups.flatMap((g) => (Array.isArray(g) ? g : g.values)));
+    const extra = (all || []).filter((value) => !placed.has(value));
+    const kept = [...groups, ...(extra.length ? [extra] : [])]
+      .map((g) => (Array.isArray(g) ? { values: g } : g))
+      .map((g) => ({ ...g, values: g.values.filter((value) => key === 'apparatus' || has(key, valueOf(key, value))) }))
+      .filter((g) => g.values.length);
+    if (!kept.length) return null;
+    return h('div', { class: 'finder-field', role: 'group', 'aria-label': label },
       h('span', { class: 'finder-label' }, label),
-      h('div', { class: 'chips' }, values.map((value) => {
-        const wanted = valueOf(key, value);
-        return button(value, () => { filters[key] = filters[key] === wanted ? '' : wanted; onChange(); }, 'chip-btn', { 'aria-pressed': filters[key] === wanted ? 'true' : 'false' });
-      })))),
+      h('div', { class: 'finder-chips' }, kept.map((g) => (g.prefix
+        ? h('span', { class: 'chip-seg' }, h('span', { class: 'chip-seg-name', 'aria-hidden': 'true' }, g.prefix),
+          g.values.map((value) => chip(key, value, value.slice(g.prefix.length), 'chip-btn seg-btn')))
+        : h('span', { class: 'chip-group' }, g.values.map((value) => chip(key, value)))))));
+  };
+  const rows = (strength ? strengthLayout(filters) : FILTER_LAYOUT).map((fields) => fields.map(field).filter(Boolean)).filter((fields) => fields.length);
+  const active = Object.values(filters).some(Boolean);
+  const matches = strength ? filterStrength(items, filters) : filterPilates(items, filters);
+  return h('section', { class: 'finder' },
+    rows.map((fields) => h('div', { class: 'finder-row' }, fields)),
     active && h('div', { class: 'row-between finder-count' },
       h('strong', {}, `符合 ${matches.length} 個`),
-      button('清除條件', () => { Object.assign(filters, emptyFilters()); onChange(); }, 'ghost')),
+      button('清除條件', () => { Object.assign(filters, strength ? emptyStrengthFilters() : emptyFilters()); onChange(); }, 'ghost')),
     active && (matches.length ? renderList(matches) : h('p', { class: 'muted' }, '沒有符合的動作，少選一個條件試試。')));
 }
 
-/** Adds one exercise without leaving the class or the plan. */
+/** Adds one exercise without leaving the class or the plan. Same rows as editing (docs/設計規範.md B-23). */
 function addExerciseSheet(kind, name, group, onAdded) {
   openSheet('新增動作', (close) => {
-    let chosen = group || '其他';
-    const input = h('input', { class: 'input', value: name || '', maxlength: 40, placeholder: '動作名稱', 'aria-label': '動作名稱' });
-    const groups = h('div', { class: 'chips' });
-    const drawGroups = () => groups.replaceChildren(...[...new Set([...groupsOf(byKind(kind), kind), '其他'])].map((option) => button(option, () => { chosen = option; drawGroups(); }, 'chip-btn', { 'aria-pressed': option === chosen ? 'true' : 'false' })));
-    drawGroups();
-    return h('div', { class: 'stack' }, input,
-      h('div', { class: 'field' }, h('div', { class: 'stepper-label' }, kind === 'pilates' ? '器材' : '部位'), groups),
+    const strength = kind === 'strength';
+    const input = h('input', { class: 'input', value: name || '', maxlength: 40, placeholder: strength ? '例如：高腳杯深蹲' : '例如：Footwork', 'aria-label': '動作名稱' });
+    const parts = strength ? groupPicker(group && group !== '其他' ? [group] : []) : null;
+    const apparatus = strength ? null : apparatusPicker(group);
+    const tags = strength ? strengthTagEditor(null) : tagEditor({});
+    return h('div', { class: 'stack' },
+      nameRow(input),
+      tagHint(kind),
+      (parts || apparatus).el,
+      tags.el,
       button('加入', () => {
         const clean = input.value.trim();
         if (!clean) { toast('名稱不可空白'); return; }
         const same = byKind(kind).find((item) => item.name === clean);
-        const exercise = same || { id: newId('ex'), name: clean, kind, group: chosen };
+        const value = tags.value();
+        const fresh = { id: newId('ex'), name: clean, kind, group: apparatus ? apparatus.value() : group || '其他', ...(value ? { tags: value, tagsEdited: true } : {}) };
+        const exercise = same || (parts ? withGroups(fresh, parts.value()) : fresh);
         if (!same) store.save('exercises', exercise);
         close();
         onAdded(exercise);
-      }, 'big primary'));
+      }, 'big primary pinned'));
   });
+}
+
+/**
+ * Body parts for a strength exercise, several allowed (2026-11-09). The first one tapped is the main one,
+ * used when counting what a student has learned; it is marked 主要 so the teacher can see which it is.
+ */
+function groupPicker(initial) {
+  const chosen = [...initial];
+  const chips = h('div', { class: 'chips' });
+  const draw = () => chips.replaceChildren(...[...BODY_GROUPS, '其他'].map((option) => {
+    const at = chosen.indexOf(option);
+    return button([option, at === 0 && chosen.length > 1 ? h('small', { class: 'chip-main' }, '主要') : null], () => {
+      if (at >= 0) chosen.splice(at, 1);
+      else if (option === '其他') chosen.splice(0, chosen.length, '其他');
+      else { const other = chosen.indexOf('其他'); if (other >= 0) chosen.splice(other, 1); chosen.push(option); }
+      draw();
+    }, 'chip-btn', { 'aria-pressed': at >= 0 ? 'true' : 'false', 'aria-label': at === 0 && chosen.length > 1 ? `${option}，主要部位` : option });
+  }));
+  draw();
+  return {
+    el: sheetRow('部位', chips),
+    value: () => chosen,
+  };
 }
 
 /** Chooses which exercises to offer in place of this one. */
@@ -121,6 +206,7 @@ export function exercisePicker(defaultKind, onPick, { current = null } = {}) {
   let group = null;
   let managing = false;
   const filters = emptyFilters();
+  const strengthFilters = emptyStrengthFilters();
   const results = h('div', { class: 'picker-results' });
   const search = h('input', { class: 'input', placeholder: '搜尋動作，中英文都可以', 'aria-label': '搜尋動作' });
   const tabs = h('div', { class: 'segmented' });
@@ -187,10 +273,10 @@ export function exercisePicker(defaultKind, onPick, { current = null } = {}) {
       parts.push(block('常用動作', common.length || managing ? (managing ? items : common) : [],
         items.length > 0 && button(managing ? '完成' : '設定常用', () => { managing = !managing; draw(); }, 'ghost')));
       if (!common.length && !managing) parts.push(h('p', { class: 'muted' }, '用過的動作會自動排到這裡，也可以按「設定常用」自己挑。'));
-      const tagged = kind === 'pilates' && items.some((item) => item.tags);
+      const tagged = items.some((item) => item.tags);
       if (!managing && tagged) {
         parts.push(h('section', { class: 'pick-block' }, h('h3', {}, '依分類找'),
-          pilatesFinder(items, filters, draw, (list) => h('div', { class: 'pick-grid' }, list.map(pick)))));
+          finder(kind, items, kind === 'strength' ? strengthFilters : filters, draw, (list) => h('div', { class: 'pick-grid' }, list.map(pick)))));
         parts.push(button('＋ 新增動作', add, 'add-row'));
       }
       if (!managing && !tagged) {
@@ -199,7 +285,7 @@ export function exercisePicker(defaultKind, onPick, { current = null } = {}) {
           h('h3', {}, kind === 'pilates' ? '依器材找' : '依部位找'),
           h('div', { class: 'chips' }, groups.map((option) => button(option, () => { group = group === option ? null : option; draw(); }, 'chip-btn', { 'aria-pressed': group === option ? 'true' : 'false' })))));
         if (group) {
-          const inGroup = items.filter((item) => (item.group || '其他') === group);
+          const inGroup = items.filter((item) => (kind === 'strength' ? exerciseGroups(item) : [item.group || '其他']).includes(group));
           parts.push(inGroup.length ? h('div', { class: 'pick-grid' }, inGroup.map(pick)) : h('p', { class: 'muted' }, `${group} 還沒有動作。`));
         }
         parts.push(button('＋ 新增動作', add, 'add-row'));
@@ -216,47 +302,165 @@ export function exercisePicker(defaultKind, onPick, { current = null } = {}) {
   return h('div', { class: 'stack' }, tabs, search, results);
 }
 
+/** One line of the add and edit sheets: the label in a fixed column, the chips beside it (B-21, B-23). */
+function sheetRow(label, chips) {
+  return h('div', { class: 'finder-row tag-row', role: 'group', 'aria-label': label }, h('span', { class: 'finder-label' }, label), chips);
+}
+
+/** The name box, its label in the same column as the rows below it. */
+function nameRow(input) {
+  return h('label', { class: 'tag-row' }, h('span', { class: 'finder-label' }, '名稱'), input);
+}
+
+/** One line above the rows instead of a hint on each, so every row label is the same size. */
+function tagHint(kind) {
+  return h('p', { class: 'stepper-label' }, kind === 'pilates'
+    ? '分類是找動作和建議退階、進階用，可以之後再補。'
+    : '部位和類別可以複選，第一個點的是主要的。分類是找動作、算學習程度用，可以之後再補。');
+}
+
+/** The apparatus of a Pilates exercise. Editing uses the same chips as adding, so a typo can't make a new apparatus. */
+function apparatusPicker(initial) {
+  let chosen = initial || '其他';
+  const chips = h('div', { class: 'chips' });
+  const draw = () => chips.replaceChildren(...[...new Set([...groupsOf(byKind('pilates'), 'pilates'), chosen, '其他'])].map((option) => button(option, () => {
+    chosen = option;
+    draw();
+  }, 'chip-btn', { 'aria-pressed': option === chosen ? 'true' : 'false' })));
+  draw();
+  return { el: sheetRow('器材', chips), value: () => chosen };
+}
+
+/** Muscles the teacher added herself, kept as options like 道具 and 備註標籤, so they can be taken off the list again. */
+function ownMuscles() {
+  return store.all('options').filter((o) => o.type === 'muscle' && !o.deleted);
+}
+
+/**
+ * Main muscles, tapped like the other rows (2026-11-24). Strength and Pilates share the list, because the handouts
+ * use the same words. 「＋ 新增」 adds a missing one for every exercise; it can be removed there, with undo.
+ * A muscle this exercise already has always shows, even after it is removed from the list.
+ */
+function musclePicker(initial) {
+  let chosen = Array.isArray(initial) ? initial.filter((m) => typeof m === 'string' && m.trim()) : [];
+  const chips = h('div', { class: 'chips' });
+  const toggle = (value) => {
+    if (!chosen.includes(value) && chosen.length >= 6) { toast('主要肌群最多 6 個'); return; }
+    chosen = chosen.includes(value) ? chosen.filter((m) => m !== value) : [...chosen, value];
+    draw();
+  };
+  const addOwn = () => openSheet('新增肌群', (close) => {
+    const input = h('input', { class: 'input', maxlength: 12, placeholder: '例如：腹橫肌', 'aria-label': '肌群名稱' });
+    const list = h('div', { class: 'stack-sm' });
+    const add = () => {
+      const name = input.value.trim();
+      if (!name) { toast('名稱不可空白'); return; }
+      if (!MUSCLES.includes(name) && !ownMuscles().some((o) => o.name === name)) store.save('options', { id: newId('opt'), type: 'muscle', name });
+      close();
+      if (chosen.includes(name)) draw(); else toggle(name);
+    };
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
+    const drawList = () => {
+      const own = ownMuscles();
+      list.replaceChildren(...(own.length ? [
+        h('div', { class: 'stepper-label' }, '你新增的肌群（移除只是不再列成按鈕，已經選了它的動作不會變）'),
+        ...own.map((option) => h('div', { class: 'row-between option-row' },
+          h('span', {}, option.name),
+          holdButton('移除', () => {
+            store.save('options', { ...option, deleted: true });
+            drawList();
+            draw();
+            toast(`已移除 ${option.name}`, { label: '復原', run: () => { store.save('options', { ...option, deleted: false }); drawList(); draw(); } });
+          }, 'ghost danger-text'))),
+      ] : []));
+    };
+    drawList();
+    return h('div', { class: 'stack' }, input, button('加入並選取', add, 'big primary'), list);
+  });
+  function draw() {
+    const extra = [...new Set([...ownMuscles().map((o) => o.name), ...chosen])].filter((m) => !MUSCLES.includes(m));
+    chips.replaceChildren(
+      ...[...MUSCLES, ...extra].map((value) => button(value, () => toggle(value), 'chip-btn', { 'aria-pressed': chosen.includes(value) ? 'true' : 'false' })),
+      button('＋ 新增', addOwn, 'chip-btn chip-add', { 'aria-label': '新增肌群' }));
+  }
+  draw();
+  return { el: sheetRow('主要肌群', chips), value: () => chosen };
+}
+
+/**
+ * Chips for the strength classification (2026-11-24): 類別 (several, the first tapped is the main one),
+ * 方向 for a push or pull, 單雙側 and the main muscles. A hand edit is kept when the built-in list changes.
+ */
+function strengthTagEditor(initial) {
+  const tags = { patterns: [...(initial?.patterns || [])], plane: initial?.plane || '', side: initial?.side || '' };
+  const muscles = musclePicker(initial?.muscles);
+  const area = h('div', { class: 'stack-sm' });
+  const toggle = (list, value) => (list.includes(value) ? list.filter((v) => v !== value) : [...list, value]);
+  const row = (label, chips) => sheetRow(label, h('div', { class: 'chips' }, chips));
+  const one = (key, values) => values.map((value) => button(value, () => { tags[key] = tags[key] === value ? '' : value; draw(); },
+    'chip-btn', { 'aria-pressed': tags[key] === value ? 'true' : 'false' }));
+  function draw() {
+    const main = tags.patterns.length > 1 ? tags.patterns[0] : '';
+    area.replaceChildren(...[
+      row('類別', STRENGTH_PATTERNS.map((value) => button([value, value === main ? h('small', { class: 'chip-main' }, '主要') : null], () => {
+        tags.patterns = toggle(tags.patterns, value);
+        draw();
+      }, 'chip-btn', { 'aria-pressed': tags.patterns.includes(value) ? 'true' : 'false', 'aria-label': value === main ? `${value}，主要類別` : value }))),
+      tags.patterns.some((p) => PLANE_PATTERNS.includes(p)) && row('方向', one('plane', STRENGTH_PLANES)),
+      row('單雙側', one('side', STRENGTH_SIDES)),
+      muscles.el,
+    ].filter(Boolean));
+  }
+  draw();
+  return { el: area, value: () => cleanStrengthTags({ ...tags, muscles: muscles.value() }) };
+}
+
 /** Chips for the Pilates classification. The teacher's changes are kept even when the handout is imported again. */
 function tagEditor(exercise) {
-  const tags = { region: '', posture: '', focus: [], level: 0, muscles: [], family: '', ...(exercise.tags || {}) };
+  const tags = { region: '', posture: '', stability: [], mobility: [], focus: [], level: 0, muscles: [], family: '', ...(exercise.tags || {}) };
+  for (const key of PILATES_LIST_KEYS) if (!Array.isArray(tags[key])) tags[key] = [];
   const area = h('div', { class: 'stack-sm' });
-  const muscles = h('input', { class: 'input', value: tags.muscles.join('、'), maxlength: 60, placeholder: '例如：臀肌、腹肌', 'aria-label': '主要肌群' });
-  const single = (key, label, values, toValue = (v) => v) => h('div', { class: 'finder-row', role: 'group', 'aria-label': label },
-    h('span', { class: 'finder-label' }, label),
+  const muscles = musclePicker(tags.muscles);
+  const single = (key, label, values, toValue = (v) => v) => sheetRow(label,
     h('div', { class: 'chips' }, values.map((value) => button(value, () => {
       tags[key] = tags[key] === toValue(value) ? (key === 'level' ? 0 : '') : toValue(value);
       draw();
     }, 'chip-btn', { 'aria-pressed': tags[key] === toValue(value) ? 'true' : 'false' }))));
+  // Several values each: tap to add, tap again to take away.
+  const many = (key, label, values) => sheetRow(label,
+    h('div', { class: 'chips' }, values.map((value) => button(value, () => {
+      tags[key] = tags[key].includes(value) ? tags[key].filter((f) => f !== value) : [...tags[key], value];
+      draw();
+    }, 'chip-btn', { 'aria-pressed': tags[key].includes(value) ? 'true' : 'false' }))));
   function draw() {
     area.replaceChildren(
       single('region', '部位', PILATES_REGIONS),
       single('posture', '姿勢', PILATES_POSTURES),
-      h('div', { class: 'finder-row', role: 'group', 'aria-label': '重點' },
-        h('span', { class: 'finder-label' }, '重點'),
-        h('div', { class: 'chips' }, PILATES_FOCUS.map((value) => button(value, () => {
-          tags.focus = tags.focus.includes(value) ? tags.focus.filter((f) => f !== value) : [...tags.focus, value];
-          draw();
-        }, 'chip-btn', { 'aria-pressed': tags.focus.includes(value) ? 'true' : 'false' })))),
+      many('stability', '穩定', PILATES_STABILITY),
+      many('mobility', '活動度', PILATES_MOBILITY),
+      many('focus', '重點', PILATES_FOCUS),
       single('level', '程度', PILATES_LEVELS, (v) => PILATES_LEVELS.indexOf(v) + 1),
-      h('label', { class: 'field' }, h('span', { class: 'stepper-label' }, '主要肌群（用、分開）'), muscles));
+      muscles.el);
   }
   draw();
   return {
     el: area,
-    value: () => cleanPilatesTags({ ...tags, muscles: muscles.value.split(/[、,，]/) }),
+    value: () => cleanPilatesTags({ ...tags, muscles: muscles.value() }),
   };
 }
 
 function editSheet(exercise) {
   openSheet('編輯動作', (close) => {
     const name = h('input', { class: 'input', value: exercise.name, 'aria-label': '動作名稱' });
-    const group = h('input', { class: 'input', value: exercise.group || '', 'aria-label': '分類或器材' });
-    const tags = exercise.kind === 'pilates' ? tagEditor(exercise) : null;
+    const strength = exercise.kind !== 'pilates';
+    const parts = strength ? groupPicker(exerciseGroups(exercise).filter((g) => g !== '其他')) : null;
+    const apparatus = strength ? null : apparatusPicker(exercise.group);
+    const tags = strength ? strengthTagEditor(exercise.tags) : tagEditor(exercise);
     return h('div', { class: 'stack' },
-      h('div', { class: 'stepper-label' }, '動作名稱'), name,
-      h('div', { class: 'stepper-label' }, exercise.kind === 'pilates' ? '器材' : '分類'), group,
-      tags && h('div', { class: 'stepper-label' }, '分類（找動作和建議退階、進階用）'),
-      tags?.el,
+      nameRow(name),
+      tagHint(exercise.kind),
+      (parts || apparatus).el,
+      tags.el,
       button(exercise.pinned ? '★ 已設為常用，點一下取消' : '☆ 設為常用', () => {
         store.save('exercises', { ...exercise, pinned: !exercise.pinned });
         close();
@@ -278,11 +482,12 @@ function editSheet(exercise) {
         }, 'ghost'),
         button('儲存', () => {
           if (!name.value.trim()) { toast('名稱不可空白'); return; }
-          const next = { ...exercise, name: name.value.trim(), group: group.value.trim() };
-          if (tags) {
-            const value = tags.value();
-            if (JSON.stringify(value) !== JSON.stringify(exercise.tags || null)) Object.assign(next, { tags: value, tagsEdited: true });
-          }
+          const named = { ...exercise, name: name.value.trim() };
+          const next = parts ? withGroups(named, parts.value()) : { ...named, group: apparatus.value() };
+          const value = tags.value();
+          // Compare cleaned tags, so tags saved before a new field existed do not count as a hand edit.
+          const before = strength ? cleanStrengthTags(exercise.tags) : cleanPilatesTags(exercise.tags);
+          if (JSON.stringify(value) !== JSON.stringify(before)) Object.assign(next, { tags: value, tagsEdited: true });
           store.save('exercises', next);
           close();
           refreshView();
@@ -331,6 +536,7 @@ function importSheet() {
 
 // Kept while the app is open, so going into an exercise and back keeps the same filters.
 const libraryFilters = emptyFilters();
+const libraryStrengthFilters = emptyStrengthFilters();
 
 export function libraryView() {
   const open = (exercise) => (exercise.handoutId ? handoutSheet(exercise, { onEdit: editSheet }) : editSheet(exercise));
@@ -353,30 +559,66 @@ export function libraryView() {
       ].filter(Boolean));
     };
     draw();
-    return h('section', { class: 'stack span-6' }, h('h2', {}, `皮拉提斯（${items.length}）`), area);
+    return h('section', { class: 'stack span-6', 'aria-label': '皮拉提斯' }, area);
+  };
+  const strengthSection = () => {
+    const items = byKind('strength');
+    if (!items.some((item) => item.tags)) return section('strength', '重訓');
+    const area = h('div', { class: 'stack' });
+    const draw = () => {
+      const active = Object.values(libraryStrengthFilters).some(Boolean);
+      area.replaceChildren(...[
+        h('div', { class: 'card' }, finder('strength', items, libraryStrengthFilters, draw, (list) => h('div', { class: 'pick-grid' }, list.map(itemButton)))),
+        !active && groupCards('strength', items),
+      ].filter(Boolean));
+    };
+    draw();
+    return h('section', { class: 'stack span-6', 'aria-label': '重訓' }, area);
+  };
+  const groupCards = (kind, items) => {
+    const groups = new Map();
+    // A strength exercise in several body parts shows under each of them.
+    for (const item of items) {
+      for (const group of kind === 'strength' ? exerciseGroups(item) : [item.group || '其他']) {
+        if (!groups.has(group)) groups.set(group, []);
+        groups.get(group).push(item);
+      }
+    }
+    return h('div', { class: 'bento' }, [...groups.entries()].map(([group, list]) => h('div', { class: `card stack-sm ${list.length > 10 ? 'span-6' : 'span-3'}` },
+      h('h3', {}, group),
+      h('div', { class: 'pick-grid' }, list.map(itemButton)))));
   };
   const section = (kind, title) => {
     const items = byKind(kind);
-    const groups = new Map();
-    for (const item of items) {
-      const group = item.group || '其他';
-      if (!groups.has(group)) groups.set(group, []);
-      groups.get(group).push(item);
-    }
-    return h('section', { class: 'stack span-6' },
-      h('h2', {}, `${title}（${items.length}）`),
+    return h('section', { class: 'stack span-6', 'aria-label': title },
       items.length === 0 && h('p', { class: 'muted' }, kind === 'pilates' ? '還沒有動作，可以按「匯入講義」。' : '還沒有動作，可以按「批次匯入」。'),
-      h('div', { class: 'bento' }, [...groups.entries()].map(([group, list]) => h('div', { class: `card stack-sm ${list.length > 10 ? 'span-6' : 'span-3'}` },
-        h('h3', {}, group),
-        h('div', { class: 'pick-grid' }, list.map(itemButton))))));
+      groupCards(kind, items));
   };
+  // One kind at a time (2026-11-24): strength used to sit under every Pilates exercise and took a long scroll to reach.
+  // The switch stays at the top while the list scrolls, and this device remembers the last kind opened.
+  const shownKind = () => (store.getMeta('libraryKind', 'strength') === 'pilates' ? 'pilates' : 'strength');
+  const kinds = h('div', { class: 'segmented', role: 'group', 'aria-label': '動作種類' });
+  const main = h('main', { class: 'page stack-lg' });
+  const drawKind = () => {
+    const kind = shownKind();
+    const tab = (value, label) => button([label, h('span', { class: 'kind-count' }, String(byKind(value).length))], () => {
+      if (value === kind) return;
+      store.setMeta('libraryKind', value);
+      drawKind();
+      document.getElementById('app')?.scrollTo({ top: 0 });
+    }, 'chip-btn', { 'aria-pressed': value === kind ? 'true' : 'false' });
+    kinds.replaceChildren(tab('strength', '重訓'), tab('pilates', '皮拉提斯'));
+    main.replaceChildren(kind === 'pilates' ? pilatesSection() : strengthSection());
+  };
+  drawKind();
   return h('div', { class: 'screen has-tabs' },
     h('header', { class: 'topbar page-title library-bar' },
       h('h1', {}, '動作庫'),
       h('div', { class: 'topbar-actions' },
         button('匯入講義', importHandoutSheet, 'ghost'),
         button('批次匯入', importSheet, 'ghost'),
-        button('＋ 新增動作', () => addExerciseSheet('strength', '', null, () => refreshView()), 'primary'))),
-    h('main', { class: 'page stack-lg' }, pilatesSection(), section('strength', '重訓')),
+        button('＋ 新增動作', () => addExerciseSheet(shownKind(), '', null, () => refreshView()), 'primary'))),
+    h('div', { class: 'library-kinds' }, kinds),
+    main,
     tabBar('library'));
 }

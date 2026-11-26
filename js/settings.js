@@ -1,11 +1,17 @@
+import { APP_VERSION, chosenCalendars, CALENDAR_KINDS, guessCalendarKind } from './core.js';
 import { h, button, tabBar, confirmSheet, openSheet, refreshView, toast } from './dom.js';
 import * as store from './store.js';
-import { call, currentStatus, isConnected, parsePairingCode, syncNow } from './sync.js';
+import { icon } from './icons.js';
+import { call, currentStatus, isConnected, parsePairingCode, photosWaitingForScript, syncNow, countWaiting, waitingTotal } from './sync.js';
+import { recordStatus, recordStatusText } from './fullrecord.js';
 import { signaturePad } from './record.js';
 import { loadDemo, clearDemo } from './demo.js';
+import { teamSection, signInWithCode, showingFreshCode } from './team.js';
+import { forgetLogin } from './identity.js';
 
-export const DEFAULT_PALETTE = 'slate';
+export const DEFAULT_PALETTE = 'mint';
 export const PALETTES = [
+  ['mint', '砂色＋森林綠', ['#F1EEE3', '#B4E5CC', '#41775C', '#A85A45']],
   ['bordeaux', '砂色＋酒紅', ['#E2DBBE', '#D5D6AA', '#987D7C', '#420C14']],
   ['slate', '砂色＋灰藍', ['#E2DBBE', '#D5D6AA', '#9D858D', '#6C809A']],
 ];
@@ -26,44 +32,85 @@ function connectSection() {
     message.textContent = '讀取日曆中';
     try {
       const data = await call('calendars');
-      const selected = store.getMeta('calendarId');
-      message.textContent = '請選擇存放預約的公司日曆';
-      calendars.replaceChildren(...data.calendars.map((calendar) => button(calendar.name, () => {
-        store.setMeta('calendarId', calendar.id);
-        toast(`已選擇 ${calendar.name}`);
-        syncNow();
-        loadCalendars();
-      }, 'list-item', { 'aria-pressed': calendar.id === selected ? 'true' : 'false' })));
+      const selected = chosenCalendars(store.getMeta('calendarIds'), store.getMeta('calendarId'));
+      message.textContent = selected.length ? `已選 ${selected.length} 本日曆。皮拉提斯和重訓分開的話，兩本都點。` : '請點存放預約的日曆，可以選好幾本';
+      // Several calendars can be on at once; a tap turns one on or off (2026-11-11). Each one that is on
+      // says what it holds: Pilates, strength, or the shared company calendar with the teacher's name in titles (2026-11-12).
+      const kinds = { ...(store.getMeta('calendarKinds', {}) || {}) };
+      calendars.replaceChildren(...data.calendars.map((calendar) => {
+        const on = selected.includes(calendar.id);
+        const toggle = button([h('span', { class: `cal-check${on ? ' is-on' : ''}`, 'aria-hidden': 'true' }, on ? icon('check') : null), calendar.name], () => {
+          const next = on ? selected.filter((id) => id !== calendar.id) : [...selected, calendar.id];
+          if (!on && !kinds[calendar.id]) store.setMeta('calendarKinds', { ...kinds, [calendar.id]: guessCalendarKind(calendar.name) });
+          store.setMeta('calendarIds', next);
+          store.setMeta('calendarId', next[0] || null);
+          toast(on ? `不再讀取 ${calendar.name}` : `已加入 ${calendar.name}`);
+          syncNow();
+          loadCalendars();
+        }, 'list-item cal-item', { 'aria-pressed': on ? 'true' : 'false' });
+        if (!on) return toggle;
+        const kind = kinds[calendar.id] || 'shared';
+        const choose = h('div', { class: 'cal-kind', role: 'group', 'aria-label': `${calendar.name}裡的課` },
+          h('span', { class: 'muted small' }, '這本是'),
+          h('span', { class: 'chip-seg' }, CALENDAR_KINDS.map(([value, label]) => button(label, () => {
+            store.setMeta('calendarKinds', { ...kinds, [calendar.id]: value });
+            toast(`${calendar.name}：${label}`);
+            syncNow();
+            loadCalendars();
+          }, 'chip-btn seg-btn', { 'aria-pressed': value === kind ? 'true' : 'false' }))));
+        return h('div', { class: 'cal-row' }, toggle, choose,
+          h('p', { class: 'muted small' }, kind === 'shared' ? '只讀標題開頭是你名字的課，課別看標題。' : `每一筆都是你的${kind === 'pilates' ? '皮拉提斯' : '重訓'}課，標題寫學生姓名就好，同名同姓再加生日（例：王小明 0828）。`));
+      }));
     } catch (error) {
       message.textContent = `讀取失敗：${error.message}`;
     }
   }
 
   // Right after pairing the calendar is the only thing left to do, so offer it without another tap.
-  if (connected && !store.getMeta('calendarId')) loadCalendars();
+  if (connected && !chosenCalendars(store.getMeta('calendarIds'), store.getMeta('calendarId')).length) loadCalendars();
 
   return h('section', { class: 'stack settings-card' },
     h('h2', {}, 'Google 連線'),
     connected ? [
       h('p', {}, `已連線，老師姓名：${conn.teacher || '未設定'}`),
       h('div', { class: `status${currentStatus().state === 'error' ? ' warn' : ''}`, 'data-sync-status': true }, currentStatus().message),
+      h('p', { class: `status${recordStatus().problem ? ' warn' : ''}`, 'data-record-status': true }, recordStatusText()),
+      (photosWaitingForScript() > 0 || recordStatus().scriptOld) && scriptUpdateHelp(),
       h('div', { class: 'row-wrap' },
-        button('立即同步', () => syncNow(), 'primary'),
+        // While the admin's new login code shows below, copying it is the one main button (2026-11-25).
+        button('立即同步', () => syncNow(), showingFreshCode() ? '' : 'primary'),
         button('選擇日曆', loadCalendars, ''),
-        button('中斷連線', () => confirmSheet('中斷連線', '這台裝置將不再同步。紀錄仍會留在這台裝置和 Google 雲端。', '中斷連線', () => {
-          store.setMeta('connection', null);
-          refreshView();
-        }), 'ghost')),
+        /^https:\/\/drive\.google\.com\//.test(recordStatus().folderUrl) && button('打開完整紀錄', () => window.open(recordStatus().folderUrl, '_blank', 'noopener'), ''),
+        button('中斷連線', async () => {
+          // Records not yet up stay only here once disconnected (2026-11-26), so say how many first.
+          const left = waitingTotal(await countWaiting());
+          confirmSheet('中斷連線', left
+            ? `這台 iPad 還有 ${left} 筆紀錄沒上傳到雲端。中斷連線後會先留在這台，重新連線才會上傳；這段時間 iPad 壞掉或清除資料就會不見。建議先按「立即同步」。`
+            : '這台裝置將不再同步。紀錄仍會留在這台裝置和 Google 雲端。', '中斷連線', () => {
+            store.setMeta('connection', null);
+            refreshView();
+          });
+        }, 'ghost')),
     ] : [
-      h('p', { class: 'muted' }, '依照「設定步驟」在 Google Apps Script 取得配對碼，貼到下面。'),
+      h('p', { class: 'muted' }, '貼上管理者寄來的整封信，或依照「設定步驟」在 Google Apps Script 取得的配對碼。'),
       code,
       button('連線', async () => {
         try {
-          store.setMeta('connection', parsePairingCode(code.value));
+          // A colleague's letter also carries their login, so one paste pairs this device and signs them in.
+          const { staff: invite, ...conn } = parsePairingCode(code.value);
+          store.setMeta('connection', conn);
           message.textContent = '測試連線中';
           const result = await call('ping');
           clearDemo();
-          toast(`已連上 ${result.email || 'Google'}，示範資料已清除`);
+          let welcome = '';
+          if (invite?.code) {
+            const signed = await signInWithCode(invite.code, true);
+            if (signed.reason === 'ok') welcome = `，歡迎${signed.staff.name}`;
+            else forgetLogin(signed.reason === 'error' || signed.reason === 'offline' ? 'missing' : signed.reason);
+          } else if (result.team) {
+            forgetLogin('missing');
+          }
+          toast(`已連上 ${result.email || 'Google'}${welcome}，示範資料已清除`);
           refreshView();
         } catch (error) {
           store.setMeta('connection', null);
@@ -75,6 +122,19 @@ function connectSection() {
     calendars);
 }
 
+/** Shown while photos or full-record PDFs wait because the Apps Script is older than them (2026-11-23, 2026-11-25). */
+function scriptUpdateHelp() {
+  return h('details', { class: 'script-help' },
+    h('summary', {}, '要怎麼更新雲端連線程式'),
+    h('div', { class: 'stack-sm' },
+      h('p', {}, '紀錄已經正常上傳。照片影片和完整紀錄 PDF 要在電腦把雲端連線程式更新一次，只做一次：'),
+      h('ol', {},
+        h('li', {}, '電腦打開 script.google.com 裡的連線程式，把新版程式整份貼上，按儲存。'),
+        h('li', {}, '「部署」→「管理部署作業」→ 鉛筆 →「版本」選「新版本」→「部署」。不要按「新增部署作業」。'),
+        h('li', {}, '回到這裡按「立即同步」，照片影片和完整紀錄 PDF 會自動補上。')),
+      h('p', { class: 'muted small' }, '網址和配對碼都不變，iPad 不用重新配對。更新程式不會動到 iPad 上和雲端裡的學生紀錄；雲端資料一律以比較新的那份為準，不會被舊資料蓋掉。')));
+}
+
 function signatureSection() {
   const saved = store.getMeta('coachSignature');
   return h('section', { class: 'stack settings-card' },
@@ -82,7 +142,7 @@ function signatureSection() {
     h('p', { class: 'muted' }, saved ? '已儲存，每堂會自動帶入。' : '簽一次後，每堂會自動帶入。'),
     button(saved ? '重新簽名' : '現在簽名', () => openSheet('教練簽名', (close) => {
       const pad = signaturePad(saved);
-      return h('div', { class: 'stack' }, pad.el, h('div', { class: 'row-between' },
+      return h('div', { class: 'stack no-select' }, pad.el, h('div', { class: 'row-between' },
         button('重簽', () => pad.clear(), ''),
         button('儲存', () => {
           store.setMeta('coachSignature', pad.isEmpty() ? null : pad.toDataUrl());
@@ -116,6 +176,7 @@ function dataSection() {
   const demo = store.getMeta('demoLoaded');
   return h('section', { class: 'stack settings-card' },
     h('h2', {}, '資料'),
+    h('p', { class: 'muted' }, `目前版本 ${APP_VERSION}`),
     h('div', { class: 'row-wrap' },
       demo
         ? button('清除示範資料', () => { clearDemo(); refreshView(); toast('示範資料已清除'); }, '')
@@ -139,6 +200,6 @@ function dataSection() {
 export function settingsView() {
   return h('div', { class: 'screen has-tabs' },
     h('header', { class: 'topbar page-title' }, h('h1', {}, '設定')),
-    h('main', { class: 'page stack' }, connectSection(), signatureSection(), paletteSection(), dataSection()),
+    h('main', { class: 'page stack' }, connectSection(), teamSection(), signatureSection(), paletteSection(), dataSection()),
     tabBar('settings'));
 }

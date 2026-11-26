@@ -1,20 +1,22 @@
 // Today's class for the student to read on the teacher's iPad. Plain words and pictures, one screen.
 // Internal notes, quality scores, help, tags, blood pressure and contraindications are never shown.
 // Going back to the records needs a one-second hold, so the student never wanders into another student's file.
-import { h, holdButton, back } from './dom.js';
+import { h, holdButton, back, openSheet } from './dom.js';
 import * as store from './store.js';
 import {
   dateKey, doneSessions, nextClassInfo, learnedSummary, exerciseTrend, layRegion,
-  reportRows, reportRegions, reportPain, effortLevel, BAND_COLORS,
+  reportRows, reportRegions, reportPain, effortLevel, BAND_COLORS, summaryForDate,
 } from './core.js';
 import { termRing, calendarPage } from './charts.js';
 import { bodyMap } from './bodymap.js';
 import { equipmentIcon } from './equipment.js';
 import { icon } from './icons.js';
+import { mine } from './team.js';
 
 const NS = 'http://www.w3.org/2000/svg';
 const WEEK = '日一二三四五六';
-const EFFORT_WORDS = { low: '輕', mid: '中', high: '累' };
+// The student's words for effort: a high score means they worked hard, not that something is wrong (2026-11-07).
+const EFFORT_WORDS = { low: '輕鬆', mid: '剛好', high: '很努力' };
 
 function svg(tag, attrs = {}) {
   const el = document.createElementNS(NS, tag);
@@ -27,11 +29,15 @@ function longDate(key) {
   return `${m} 月 ${d} 日（星期${WEEK[new Date(y, m - 1, d).getDay()]}）`;
 }
 
-/** The class to show: the one asked for, else today's once something is done, else the latest finished. */
+/**
+ * The class to show: the one asked for, else today's once something is done (this teacher's own first, when two
+ * teachers had the student today), else the latest finished.
+ */
 function pickSession(studentId, sessionId) {
   const all = store.all('sessions').filter((s) => s.studentId === studentId && !s.deleted);
   if (sessionId) return all.find((s) => s.id === sessionId) || null;
-  const today = all.filter((s) => s.date === dateKey() && s.rows.some((r) => r.sets.some((x) => x.done))).sort((a, b) => (b.finishedAt || b.updatedAt || 0) - (a.finishedAt || a.updatedAt || 0))[0];
+  const today = all.filter((s) => s.date === dateKey() && s.rows.some((r) => r.sets.some((x) => x.done)))
+    .sort((a, b) => (Number(mine(b)) - Number(mine(a))) || (b.finishedAt || b.updatedAt || 0) - (a.finishedAt || a.updatedAt || 0))[0];
   return today || doneSessions(all, studentId)[0] || null;
 }
 
@@ -44,6 +50,31 @@ function goalCard(student) {
     h('p', { class: student.goal ? 'rp-say' : 'rp-note' }, student.goal || '下次和老師一起訂')));
 }
 
+/** 20 when the whole text fits, else 16 for all of it (as on the overview, L-8). */
+function fitSay(el) {
+  requestAnimationFrame(() => {
+    if (el.isConnected && el.scrollHeight > el.clientHeight + 1) el.classList.add('is-small');
+  });
+  return el;
+}
+
+/** The teacher's summary for the student, read as the reason for the goal beside it (2026-11-24). */
+function whyCard(student, summary) {
+  return card('span-4 rp-why', null,
+    h('div', { class: 'rp-why-part' }, h('h3', {}, '老師的觀察'), fitSay(h('p', { class: 'rp-say rp-fit' }, summary.text))),
+    h('span', { class: 'rp-why-arrow', 'aria-hidden': 'true' }, icon('next')),
+    h('div', { class: 'rp-why-part' }, h('h3', {}, '所以我們的目標'),
+      student.goal ? fitSay(h('p', { class: 'rp-say rp-fit' }, student.goal)) : h('p', { class: 'rp-note' }, '下次和老師一起訂')));
+}
+
+/** 今天的小目標 (2026-11-26): the line the teacher set for this class, told to the student as it was written. */
+function classGoalCard(session) {
+  const goal = String(session.classGoal || '').trim();
+  return goal ? card('span-6 rp-class-goal', null,
+    h('h3', {}, icon('star'), '今天的小目標'),
+    fitSay(h('p', { class: 'rp-say rp-fit' }, goal))) : null;
+}
+
 function termCard(session) {
   if (!session.classNo) return card('span-2', '這一期上到第幾堂', h('p', { class: 'rp-note' }, '老師還沒設定'));
   const left = Math.max(0, session.packageSize - session.classNo);
@@ -52,8 +83,32 @@ function termCard(session) {
     h('div', {}, h('p', { class: 'rp-big' }, `第 ${session.classNo} 堂`), h('p', { class: 'rp-say' }, left ? `還有 ${left} 堂` : '這期最後一堂'))));
 }
 
+function nextTime(info) {
+  if (!info.time) return '';
+  const [hour, minute] = info.time.split(':').map(Number);
+  return `${hour >= 12 ? '下午' : '上午'} ${hour > 12 ? hour - 12 : hour}:${String(minute).padStart(2, '0')}`;
+}
+
+/** The class count and the next class in one card, when the summary takes the room of the first row. */
+function termNextCard(session, student) {
+  const info = nextClassInfo(student, store.all('events'), dateKey(), store.all('students'));
+  const left = session.classNo ? Math.max(0, session.packageSize - session.classNo) : 0;
+  const time = nextTime(info);
+  const week = info.date ? `星期${WEEK[new Date(`${info.date}T00:00`).getDay()]}` : '';
+  return card('span-2 rp-term-next', null,
+    session.classNo
+      ? h('div', { class: 'rp-side' }, termRing(session.classNo, session.packageSize, false),
+        h('div', {}, h('p', { class: 'rp-big' }, `第 ${session.classNo} 堂`), h('p', { class: 'rp-note' }, left ? `這一期還有 ${left} 堂` : '這期最後一堂')))
+      : h('p', { class: 'rp-note' }, '第幾堂：老師還沒設定'),
+    h('div', { class: 'rp-side' }, calendarPage(info.date || ''),
+      h('div', {}, h('p', { class: 'rp-note' }, info.date ? `下次上課・${week}` : '下次上課'),
+        info.date
+          ? h('p', { class: 'rp-big' }, time || '時間再確認')
+          : h('p', { class: 'rp-big' }, '和老師約時間'))));
+}
+
 function nextCard(student) {
-  const info = nextClassInfo(student, store.all('events'), dateKey());
+  const info = nextClassInfo(student, store.all('events'), dateKey(), store.all('students'));
   if (!info.date) return card('span-2', '下次上課', h('div', { class: 'rp-side' }, calendarPage(''), h('p', { class: 'rp-say' }, '和老師約時間')));
   const [hour, minute] = (info.time || '').split(':').map(Number);
   const time = info.time ? `${hour >= 12 ? '下午' : '上午'} ${hour > 12 ? hour - 12 : hour}:${String(minute).padStart(2, '0')}` : '';
@@ -85,7 +140,7 @@ function amountCell(row) {
 function effortCell(rpe) {
   if (!rpe) return h('span', { class: 'rp-effort' }, h('span', { class: 'rp-unit' }, '—'));
   const level = effortLevel(rpe);
-  return h('span', { class: 'rp-effort', 'aria-label': `費力 ${rpe} 分，10 分最累` },
+  return h('span', { class: 'rp-effort', 'aria-label': `費力 ${rpe} 分，10 分是最努力` },
     h('span', { class: `rp-bar is-${level}`, 'aria-hidden': 'true' }, Array.from({ length: 10 }, (_, i) => h('i', { class: i < rpe ? 'on' : '' }))),
     h('b', {}, rpe));
 }
@@ -96,11 +151,11 @@ function exercisesCard(rows) {
   return card(rows.length > 5 ? 'span-6 rp-ex is-dense' : 'span-6 rp-ex', null,
     h('div', { class: 'rp-ex-top' },
       h('h3', {}, '今天做的動作'),
-      h('p', { class: 'rp-sum' }, h('b', {}, `${rows.length} 個動作`), regions.length ? '，練到' : '',
+      h('p', { class: 'rp-sum' }, '今天完成 ', h('b', {}, `${rows.length} 個動作`), regions.length ? '，練到' : '',
         regions.map((r) => h('span', { class: 'rp-tag' }, `${r.region} ${r.count}`)))),
     h('div', { class: 'rp-head', 'aria-hidden': 'true' },
       h('span', {}, '動作'), h('span', {}, '重量／彈簧'), h('span', {}, '次數・組數'),
-      h('span', {}, '費力', ['low', 'mid', 'high'].map((level) => h('span', { class: 'rp-key' }, h('i', { class: `is-${level}` }), EFFORT_WORDS[level])))),
+      h('span', {}, '費力')),
     h('ol', { class: 'rp-list' }, rows.map((row) => h('li', { class: 'rp-row' },
       h('span', { class: 'rp-what' },
         h('span', { class: 'rp-eq' }, row.equipment ? equipmentIcon(row.equipment) : icon('dumbbell')),
@@ -111,19 +166,27 @@ function exercisesCard(rows) {
       effortCell(row.rpe)))),
     h('p', { class: 'rp-legend' },
       anyUp && h('span', {}, h('span', { class: 'rp-up' }, '↑2'), ' 比上次重 2 公斤'),
-      h('span', {}, h('span', { class: 'rp-sets' }, h('i')), ' 一個圓點是一組')));
+      h('span', {}, h('span', { class: 'rp-sets' }, h('i')), ' 一個圓點是一組'),
+      h('span', {}, '費力', ['low', 'mid', 'high'].map((level) => h('span', { class: 'rp-key' }, h('i', { class: `is-${level}` }), EFFORT_WORDS[level])))));
 }
 
 function painCard(session, history) {
   const items = reportPain(session, history);
-  if (!items.length) return card('span-2', '疼痛', h('p', { class: 'rp-none' }, icon('check'), '今天沒有記到疼痛'));
+  // Told calmly: the score in plain ink, and a drop since last time said as progress (2026-11-07).
+  if (!items.length) return card('span-2', '身體的感覺', h('p', { class: 'rp-none' }, icon('check'), '今天身體沒有不舒服'));
   const map = bodyMap(() => {}, { readOnly: true });
   map.update(Object.fromEntries(items.filter((i) => i.score > 0).map((i) => [i.part, i.score])), null);
-  return card('span-2 rp-pain-card', '疼痛', h('div', { class: 'rp-pain' }, map.el,
+  const change = (item) => {
+    if (item.before === null) return null;
+    if (item.before > item.score) return h('p', { class: 'rp-better' }, icon('check'), `比上次少 ${item.before - item.score} 分`);
+    if (item.before === item.score) return h('p', { class: 'rp-note' }, '和上次一樣');
+    return h('p', { class: 'rp-note' }, `上次 ${item.before} 分`);
+  };
+  return card('span-2 rp-pain-card', '身體的感覺', h('div', { class: 'rp-pain' }, map.el,
     h('div', { class: 'rp-pain-list' }, items.slice(0, 2).map((item) => h('div', {},
-      h('p', { class: 'rp-say' }, `${item.part} `, h('b', { class: 'rp-alert' }, `${item.score} 分`)),
-      item.before !== null && h('p', { class: 'rp-note' }, `上次 ${item.before} 分`))),
-      h('p', { class: 'rp-scale' }, '0 不痛・10 最痛'))));
+      h('p', { class: 'rp-say' }, `${item.part} `, h('b', { class: 'rp-score' }, `${item.score} 分`)),
+      change(item))),
+      h('p', { class: 'rp-scale' }, '0 分是完全不痛'))));
 }
 
 /** One exercise's weight over the last classes: the one done most often that has a line to draw. */
@@ -156,16 +219,25 @@ function trendCard(session, history) {
 
 function learnedCard(session, history, span) {
   const summary = learnedSummary([session, ...history], store.all('exercises'), (id) => store.get('exercises', id));
-  const counts = new Map();
+  // Grouped by the student's words for each body part; a tap lists the exercises themselves (2026-11-09).
+  const byRegion = new Map();
   for (const group of [...summary.strength.groups, ...summary.pilates.groups]) {
-    if (!group.learned || group.group === '未分類' || group.group === '其他') continue;
-    const name = layRegion(group.group);
-    counts.set(name, (counts.get(name) || 0) + group.learned);
+    if (!group.learned) continue;
+    const name = group.group === '未分類' || group.group === '其他' ? '其他' : layRegion(group.group);
+    byRegion.set(name, [...(byRegion.get(name) || []), ...group.names]);
   }
   const total = summary.strength.count + summary.pilates.count;
-  const tiles = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, span === 'span-2' ? 4 : 6);
-  return card(span, '已經學會的動作', h('p', { class: 'rp-big' }, `${total} 個`),
-    tiles.length > 0 && h('div', { class: 'rp-tiles' }, tiles.map(([name, n]) => h('div', { class: 'rp-tile' }, h('b', {}, `${n} 個`), h('span', {}, name)))));
+  const tiles = [...byRegion.entries()].filter(([name]) => name !== '其他')
+    .sort((a, b) => b[1].length - a[1].length).slice(0, span === 'span-2' ? 4 : 6);
+  const open = () => openSheet('已經學會的動作', () => h('div', { class: 'stack rp-learned' },
+    [...byRegion.entries()].sort((a, b) => (a[0] === '其他') - (b[0] === '其他') || b[1].length - a[1].length).map(([name, names]) => h('section', { class: 'field' },
+      h('h3', { class: 'rp-learned-head' }, name, h('span', {}, `${names.length} 個`)),
+      h('ul', { class: 'rp-learned-list' }, names.map((n) => h('li', {}, n))))),
+    total === 0 && h('p', { class: 'rp-note' }, '做完第一個動作就會出現在這裡。')));
+  return h('button', { type: 'button', class: `card rp-card rp-learn ${span}`, onclick: open, 'aria-label': `已經學會 ${total} 個動作，點一下看是哪些` },
+    h('h3', {}, '已經學會的動作', h('span', { class: 'rp-more', 'aria-hidden': 'true' }, icon('next'))),
+    h('p', { class: 'rp-big' }, `${total} 個`),
+    tiles.length > 0 && h('div', { class: 'rp-tiles' }, tiles.map(([name, names]) => h('div', { class: 'rp-tile' }, h('b', {}, `${names.length} 個`), h('span', {}, name)))));
 }
 
 export function reportView({ studentId, sessionId }) {
@@ -180,14 +252,15 @@ export function reportView({ studentId, sessionId }) {
   const history = doneSessions(store.all('sessions'), studentId).filter((s) => s.id !== session.id && (s.date + (s.finishedAt || 0)) <= (session.date + (session.finishedAt || Number.MAX_SAFE_INTEGER)));
   const rows = reportRows(session, history, (id) => store.get('exercises', id));
   const trend = trendCard(session, history);
+  const summary = summaryForDate(student, session.date);
   return h('div', { class: 'screen report' },
     h('header', { class: 'topbar rp-top' },
       h('div', { class: 'rp-title' }, h('h1', {}, student.name), h('p', {}, longDate(session.date))),
       leave),
     h('main', { class: 'page bento rp-grid' },
-      goalCard(student),
-      termCard(session),
-      nextCard(student),
+      // With a summary the first row reads "what the teacher saw → so our goal"; the class count and next class share a card.
+      ...(summary ? [whyCard(student, summary), termNextCard(session, student)] : [goalCard(student), termCard(session), nextCard(student)]),
+      classGoalCard(session),
       rows.length ? exercisesCard(rows) : card('span-6', '今天做的動作', h('p', { class: 'rp-note' }, '做完第一組就會出現在這裡。')),
       painCard(session, history),
       trend,
